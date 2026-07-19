@@ -1,0 +1,35 @@
+{
+  "name": "@virazh/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsup",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.0.2",
+    "@fastify/cors": "^11.0.1",
+    "@fastify/static": "^8.2.0",
+    "@virazh/game-engine": "workspace:*",
+    "@virazh/protocol": "workspace:*",
+    "cookie": "^1.0.2",
+    "drizzle-orm": "^0.44.3",
+    "fastify": "^5.4.0",
+    "postgres": "^3.4.7",
+    "socket.io": "^4.8.1",
+    "zod": "^4.0.5"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.15",
+    "drizzle-kit": "^0.31.4",
+    "tsx": "^4.20.3",
+    "tsup": "^8.5.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

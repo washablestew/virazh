@@ -1,0 +1,64 @@
+import { type BrowserContext, expect, type Page, test } from "@playwright/test";
+
+async function createRoom(page: Page): Promise<string> {
+  await page.goto("/");
+  await page.getByPlaceholder("Например, Миша").fill("Анна");
+  await page.getByRole("button", { name: /Создать комнату/ }).click();
+  await expect(page.getByText("Перед стартом")).toBeVisible();
+  return new URL(page.url()).searchParams.get("room") as string;
+}
+
+async function joinRoom(context: BrowserContext, code: string): Promise<Page> {
+  const page = await context.newPage();
+  await page.goto(`/?room=${code}`);
+  await expect(page.getByText(/Сначала войдите/)).toBeVisible();
+  await page.getByRole("button", { name: "Закрыть" }).click();
+  await page.getByPlaceholder("Например, Миша").fill("Борис");
+  await page.getByLabel("Код комнаты").fill(code);
+  await page.getByRole("button", { name: "Войти" }).click();
+  await expect(page.getByText("Перед стартом")).toBeVisible();
+  return page;
+}
+
+test("двое игроков проводят гонку, переподключаются и видят подиум", async ({ browser, page }) => {
+  const code = await createRoom(page);
+  const secondContext = await browser.newContext();
+  const second = await joinRoom(secondContext, code);
+
+  await page.getByRole("button", { name: /Нева/ }).click();
+  await second.getByRole("button", { name: /Луч/ }).click();
+  await page.getByRole("button", { name: "Я готов" }).click();
+  await second.getByRole("button", { name: "Я готов" }).click();
+  await expect(page.getByRole("button", { name: /Начать гонку/ })).toBeEnabled();
+  await page.getByRole("button", { name: /Начать гонку/ }).click();
+  await expect(page.getByText(/Твой ход|Ходит/).first()).toBeVisible();
+
+  for (let turn = 0; turn < 18; turn += 1) {
+    if (turn === 8) {
+      await page.reload();
+      await expect(page.getByText(/Твой ход|Ходит/).first()).toBeVisible();
+    }
+    const candidates = [page, second];
+    let active: Page | null = null;
+    for (const candidate of candidates) {
+      if (
+        await candidate
+          .getByText("Твой ход", { exact: true })
+          .isVisible()
+          .catch(() => false)
+      )
+        active = candidate;
+    }
+    expect(active).not.toBeNull();
+    await active?.locator(".hand-card-button:not([disabled])").first().click();
+    await active?.locator(".drop-zone.legal").first().click();
+    if (turn < 17)
+      await expect(
+        active?.locator(".hand-card-button.selected") ?? page.locator("body"),
+      ).toHaveCount(0);
+  }
+
+  await expect(page.getByText("Гонка завершена")).toBeVisible();
+  await expect(second.getByText("Гонка завершена")).toBeVisible();
+  await secondContext.close();
+});

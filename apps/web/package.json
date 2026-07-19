@@ -1,0 +1,26 @@
+{
+  "name": "@virazh/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "tsc -b && vite build",
+    "typecheck": "tsc -b",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@virazh/game-engine": "workspace:*",
+    "@virazh/protocol": "workspace:*",
+    "@vitejs/plugin-react": "latest",
+    "socket.io-client": "^4.8.1",
+    "vite": "latest",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "typescript": "^5.8.3"
+  }
+}
