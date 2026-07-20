@@ -14,7 +14,7 @@ const ids = [randomUUID(), randomUUID()];
 
 function gameWith(peloton: Card[], hand: HandCard[]): EngineGameState {
   return {
-    rulesVersion: 2,
+    rulesVersion: 3,
     status: "playing",
     revision: 2,
     turnPlayerId: ids[0] ?? null,
@@ -73,7 +73,7 @@ describe("game engine", () => {
         game.players.flatMap((player) => [...player.hand, ...player.deck]).map((card) => card.id),
       ).size,
     ).toBe(22);
-    expect(game.rulesVersion).toBe(2);
+    expect(game.rulesVersion).toBe(3);
     expect(game.players.flatMap((player) => player.hand).every((card) => !("type" in card))).toBe(
       true,
     );
@@ -116,6 +116,88 @@ describe("game engine", () => {
     ]);
     expect(result.events.filter((event) => event.type === "pair.chased")).toHaveLength(1);
     expect(result.events.filter((event) => event.type === "sprinters.attacked")).toHaveLength(0);
+  });
+
+  it("без своего гонщика впереди связка обгоняет одного гонщика", () => {
+    const sprinter = createTeamDeck("neva")[0] as Card;
+    const marathoner = createTeamDeck("neva").find((card) => card.role === "marathoner") as Card;
+    const rival = createTeamDeck("luch")[0] as Card;
+    const result = applyPlayCard(
+      gameWith([rival, sprinter], [marathoner]),
+      ids[0] as string,
+      command(marathoner.id, sprinter.id, "after"),
+    );
+    expect(result.state.peloton.map((card) => card.id)).toEqual([
+      sprinter.id,
+      marathoner.id,
+      rival.id,
+    ]);
+    expect(result.events).toContainEqual({
+      type: "pair.chased",
+      cardIds: [sprinter.id, marathoner.id],
+      reason: "advance",
+      targetCardId: null,
+    });
+  });
+
+  it("не двигает связку, если спринтер уже находится в голове", () => {
+    const sprinter = createTeamDeck("neva")[0] as Card;
+    const marathoner = createTeamDeck("neva").find((card) => card.role === "marathoner") as Card;
+    const result = applyPlayCard(
+      gameWith([sprinter], [marathoner]),
+      ids[0] as string,
+      command(marathoner.id, sprinter.id, "after"),
+    );
+    expect(result.state.peloton.map((card) => card.id)).toEqual([sprinter.id, marathoner.id]);
+    expect(result.events.some((event) => event.type === "pair.chased")).toBe(false);
+  });
+
+  it("обгоняет одного универсала по пути к своей группе", () => {
+    const neva = createTeamDeck("neva");
+    const teammate = neva[1] as Card;
+    const sprinter = neva[0] as Card;
+    const marathoner = neva.find((card) => card.role === "marathoner") as Card;
+    const allRounder = createTeamDeck("luch").find((card) => card.role === "allRounder") as Card;
+    const result = applyPlayCard(
+      gameWith([teammate, allRounder, sprinter], [marathoner]),
+      ids[0] as string,
+      command(marathoner.id, sprinter.id, "after"),
+    );
+    expect(result.state.peloton.map((card) => card.id)).toEqual([
+      teammate.id,
+      sprinter.id,
+      marathoner.id,
+      allRounder.id,
+    ]);
+  });
+
+  it("встраивается между двумя универсалами и не обгоняет переднего", () => {
+    const neva = createTeamDeck("neva");
+    const teammate = neva[1] as Card;
+    const sprinter = neva[0] as Card;
+    const marathoner = neva.find((card) => card.role === "marathoner") as Card;
+    const allRounders = createTeamDeck("luch").filter((card) => card.role === "allRounder");
+    const front = allRounders[0] as Card;
+    const rear = allRounders[1] as Card;
+    const result = applyPlayCard(
+      gameWith([teammate, front, rear, sprinter], [marathoner]),
+      ids[0] as string,
+      command(marathoner.id, sprinter.id, "after"),
+    );
+    expect(result.state.peloton.map((card) => card.id)).toEqual([
+      teammate.id,
+      front.id,
+      sprinter.id,
+      marathoner.id,
+      rear.id,
+    ]);
+    expect(result.events).toContainEqual({
+      type: "pair.chased",
+      cardIds: [sprinter.id, marathoner.id],
+      reason: "all-rounder-barrier",
+      targetCardId: teammate.id,
+      barrierCardIds: [front.id, rear.id],
+    });
   });
 
   it("отклоняет устаревший ход и повторно принимает уже записанный actionId без изменений", () => {

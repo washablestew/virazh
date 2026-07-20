@@ -217,9 +217,15 @@ function resolveMarathonChase(
   peloton: Card[],
   cardId: string,
   placement: Placement,
-): { cards: Card[]; pair: [string, string] | null; targetCardId: string | null } {
+): {
+  cards: Card[];
+  pair: [string, string] | null;
+  reason: "teammate" | "advance" | "all-rounder-barrier" | null;
+  targetCardId: string | null;
+  barrierCardIds?: [string, string];
+} {
   if (placement.side !== "after" || !placement.targetCardId) {
-    return { cards: peloton, pair: null, targetCardId: null };
+    return { cards: peloton, pair: null, reason: null, targetCardId: null };
   }
   const marathonIndex = peloton.findIndex((card) => card.id === cardId);
   const marathoner = peloton[marathonIndex];
@@ -232,24 +238,44 @@ function resolveMarathonChase(
     anchor.team !== marathoner.team ||
     marathonIndex !== anchorIndex + 1
   ) {
-    return { cards: peloton, pair: null, targetCardId: null };
+    return { cards: peloton, pair: null, reason: null, targetCardId: null };
   }
 
   let targetIndex = anchorIndex - 1;
   while (targetIndex >= 0 && peloton[targetIndex]?.team !== marathoner.team) targetIndex -= 1;
   const target = peloton[targetIndex];
-  if (!target) return { cards: peloton, pair: null, targetCardId: null };
+
+  if (!target && anchorIndex === 0) {
+    return { cards: peloton, pair: null, reason: null, targetCardId: null };
+  }
+
+  let insertionIndex = target ? targetIndex + 1 : anchorIndex - 1;
+  let reason: "teammate" | "advance" | "all-rounder-barrier" = target ? "teammate" : "advance";
+  let barrierCardIds: [string, string] | undefined;
+
+  const lastBarrierRearIndex = target ? targetIndex + 2 : anchorIndex - 1;
+  for (let rearIndex = anchorIndex - 1; rearIndex >= lastBarrierRearIndex; rearIndex -= 1) {
+    const rear = peloton[rearIndex];
+    const front = peloton[rearIndex - 1];
+    if (rear?.role === "allRounder" && front?.role === "allRounder") {
+      insertionIndex = rearIndex;
+      reason = "all-rounder-barrier";
+      barrierCardIds = [front.id, rear.id];
+      break;
+    }
+  }
 
   const pair: [Card, Card] = [anchor, marathoner];
   const withoutPair = peloton.filter(
     (_, index) => index !== anchorIndex && index !== marathonIndex,
   );
-  const adjustedTarget = withoutPair.findIndex((card) => card.id === target.id);
-  withoutPair.splice(adjustedTarget + 1, 0, ...pair);
+  withoutPair.splice(insertionIndex, 0, ...pair);
   return {
     cards: withoutPair,
     pair: [anchor.id, marathoner.id],
-    targetCardId: target.id,
+    reason,
+    targetCardId: target?.id ?? null,
+    ...(barrierCardIds ? { barrierCardIds } : {}),
   };
 }
 
@@ -346,8 +372,14 @@ export function applyPlayCard(
     } else if (card.role === "marathoner") {
       const chase = resolveMarathonChase(peloton, card.id, command.placement);
       peloton = chase.cards;
-      if (chase.pair && chase.targetCardId) {
-        events.push({ type: "pair.chased", cardIds: chase.pair, targetCardId: chase.targetCardId });
+      if (chase.pair && chase.reason) {
+        events.push({
+          type: "pair.chased",
+          cardIds: chase.pair,
+          reason: chase.reason,
+          targetCardId: chase.targetCardId,
+          ...(chase.barrierCardIds ? { barrierCardIds: chase.barrierCardIds } : {}),
+        });
       }
     }
   }

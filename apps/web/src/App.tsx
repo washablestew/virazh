@@ -6,13 +6,14 @@ import {
   type HandCard,
   isEventCard,
   type Placement,
+  type PlayCardCommand,
   ROLE_NAMES,
   type RoomSnapshot,
   TEAM_NAMES,
   type Team,
   teamIds,
 } from "@virazh/protocol";
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { socket } from "./socket";
 
 const TEAM_COLORS: Record<Team, string> = {
@@ -24,19 +25,40 @@ const TEAM_COLORS: Record<Team, string> = {
 };
 
 async function api<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    credentials: "include",
-    body: JSON.stringify(body),
-  });
-  const data = (await response.json()) as T & { message?: string };
-  if (!response.ok) throw new Error(data.message ?? "Не удалось выполнить запрос");
-  return data;
+  try {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify(body),
+    });
+    const raw = await response.text();
+    let data = {} as T & { message?: string };
+    if (raw) {
+      try {
+        data = JSON.parse(raw) as T & { message?: string };
+      } catch {
+        throw new Error("Сервер временно недоступен. Подождите несколько секунд и повторите");
+      }
+    }
+    if (!response.ok) throw new Error(data.message ?? "Сервер временно не принял запрос");
+    if (!raw) throw new Error("Сервер просыпается. Подождите несколько секунд и повторите");
+    return data;
+  } catch (error) {
+    if (error instanceof Error && !error.message.includes("fetch")) throw error;
+    throw new Error("Не удалось связаться с сервером. Проверьте интернет и повторите");
+  }
 }
 
 function roomFromUrl(): string {
   return new URLSearchParams(window.location.search).get("room")?.toUpperCase() ?? "";
+}
+
+function updateRoomUrl(code: string | null): void {
+  const url = new URL(window.location.href);
+  if (code) url.searchParams.set("room", code);
+  else url.searchParams.delete("room");
+  window.history.replaceState(null, "", url.href);
 }
 
 export function App() {
@@ -45,48 +67,71 @@ export function App() {
   const [error, setError] = useState("");
   const [rulesOpen, setRulesOpen] = useState(false);
   const [connecting, setConnecting] = useState(Boolean(roomCode));
+  const roomCodeRef = useRef(roomCode);
 
   const subscribe = useCallback((code: string) => {
+    const normalized = code.toUpperCase();
     setConnecting(true);
     setError("");
-    setRoomCode(code);
-    window.history.replaceState(null, "", `?room=${code}`);
-    if (socket.connected) socket.disconnect();
-    socket.connect();
-    socket.once("connect", () => socket.emit("room:subscribe", { code }));
+    setRoomCode(normalized);
+    roomCodeRef.current = normalized;
+    updateRoomUrl(normalized);
+    if (socket.connected) socket.emit("room:subscribe", { code: normalized });
+    else socket.connect();
   }, []);
 
   useEffect(() => {
     const onSnapshot = (next: RoomSnapshot) => {
       setSnapshot(next);
       setRoomCode(next.code);
+      roomCodeRef.current = next.code;
       setConnecting(false);
+      setError("");
     };
     const onRejected = ({ message }: { message: string }) => {
       setError(message);
       setConnecting(false);
     };
-    const onConnectError = (next: Error) => {
-      setError(next.message);
-      setConnecting(false);
+    const onConnect = () => {
+      const code = roomCodeRef.current;
+      if (code) socket.emit("room:subscribe", { code });
     };
+    const onConnectError = (next: Error) => {
+      if (next.message === "Сначала войдите в комнату") {
+        setError(next.message);
+        setConnecting(false);
+        socket.disconnect();
+      } else {
+        setError("Связь с гонкой задерживается. Продолжаем подключаться…");
+      }
+    };
+    const onDisconnect = (reason: string) => {
+      if (roomCodeRef.current && reason !== "io client disconnect") {
+        setError("Связь прервалась. Восстанавливаем состояние гонки…");
+      }
+    };
+    socket.on("connect", onConnect);
     socket.on("room:snapshot", onSnapshot);
     socket.on("command:rejected", onRejected);
     socket.on("connect_error", onConnectError);
-    if (roomCode && !socket.active) subscribe(roomCode);
+    socket.on("disconnect", onDisconnect);
+    if (roomCodeRef.current && !socket.connected) socket.connect();
     return () => {
+      socket.off("connect", onConnect);
       socket.off("room:snapshot", onSnapshot);
       socket.off("command:rejected", onRejected);
       socket.off("connect_error", onConnectError);
+      socket.off("disconnect", onDisconnect);
     };
-  }, [roomCode, subscribe]);
+  }, []);
 
   const leave = () => {
     socket.disconnect();
     setSnapshot(null);
     setRoomCode("");
+    roomCodeRef.current = "";
     setError("");
-    window.history.replaceState(null, "", window.location.pathname);
+    updateRoomUrl(null);
   };
 
   return (
@@ -367,24 +412,89 @@ function placementToIndex(peloton: Card[], placement: Placement): number {
 function Race({ snapshot }: { snapshot: RoomSnapshot }) {
   const { game } = snapshot;
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pending, setPending] = useState<PlayCardCommand | null>(null);
+  const [slowCommand, setSlowCommand] = useState(false);
+  const pendingRef = useRef<PlayCardCommand | null>(null);
+  const needsResendRef = useRef(false);
   const selected = game.you.hand.find((card) => card.id === selectedId) ?? null;
   const yourTurn = game.turnPlayerId === game.you.id;
   const current = game.players.find((player) => player.id === game.turnPlayerId);
   const legalByIndex = useMemo(() => {
-    if (!selected || isEventCard(selected) || !yourTurn) return new Map<number, Placement>();
+    if (!selected || isEventCard(selected) || !yourTurn || pending)
+      return new Map<number, Placement>();
     return new Map(
       getLegalPlacements(game.peloton, selected.team, selected.role).map((placement) => [
         placementToIndex(game.peloton, placement),
         placement,
       ]),
     );
-  }, [game.peloton, selected, yourTurn]);
+  }, [game.peloton, selected, yourTurn, pending]);
 
   useEffect(() => setSelectedId(null), []);
 
+  useEffect(() => {
+    pendingRef.current = pending;
+    if (!pending) {
+      setSlowCommand(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowCommand(true), 2_000);
+    return () => window.clearTimeout(timer);
+  }, [pending]);
+
+  useEffect(() => {
+    const onDisconnect = () => {
+      if (pendingRef.current) needsResendRef.current = true;
+    };
+    const onAccepted = ({ actionId }: { actionId: string }) => {
+      if (pendingRef.current?.actionId === actionId) {
+        socket.emit("room:subscribe", { code: snapshot.code });
+      }
+    };
+    const onRejected = ({ actionId }: { actionId?: string }) => {
+      if (pendingRef.current && (!actionId || pendingRef.current.actionId === actionId)) {
+        pendingRef.current = null;
+        needsResendRef.current = false;
+        setPending(null);
+      }
+    };
+    socket.on("disconnect", onDisconnect);
+    socket.on("command:accepted", onAccepted);
+    socket.on("command:rejected", onRejected);
+    return () => {
+      socket.off("disconnect", onDisconnect);
+      socket.off("command:accepted", onAccepted);
+      socket.off("command:rejected", onRejected);
+    };
+  }, [snapshot.code]);
+
+  useEffect(() => {
+    if (!pending) return;
+    const applied =
+      game.revision > pending.expectedRevision ||
+      !game.you.hand.some((card) => card.id === pending.cardId);
+    if (applied) {
+      pendingRef.current = null;
+      needsResendRef.current = false;
+      setPending(null);
+      setSelectedId(null);
+    } else if (needsResendRef.current && socket.connected) {
+      needsResendRef.current = false;
+      socket.emit("game:play", pending);
+    }
+  }, [game.revision, game.you.hand, pending]);
+
+  const submitCommand = (command: PlayCardCommand) => {
+    if (pendingRef.current) return;
+    pendingRef.current = command;
+    needsResendRef.current = false;
+    setPending(command);
+    socket.emit("game:play", command);
+  };
+
   const play = (placement: Placement) => {
-    if (!selected || isEventCard(selected)) return;
-    socket.emit("game:play", {
+    if (!selected || isEventCard(selected) || pendingRef.current) return;
+    submitCommand({
       actionId: crypto.randomUUID(),
       expectedRevision: game.revision,
       cardId: selected.id,
@@ -393,8 +503,8 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
   };
 
   const playEvent = (targetCardId: string) => {
-    if (!selected || !isEventCard(selected)) return;
-    socket.emit("game:play", {
+    if (!selected || !isEventCard(selected) || pendingRef.current) return;
+    submitCommand({
       actionId: crypto.randomUUID(),
       expectedRevision: game.revision,
       cardId: selected.id,
@@ -409,7 +519,15 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
           <p className="eyebrow">
             Ход {game.turnNumber} · Пелотон {game.peloton.length}/{game.players.length * 9}
           </p>
-          <h1>{yourTurn ? "Твой ход" : `Ходит ${current?.nickname ?? "соперник"}`}</h1>
+          <h1>
+            {pending
+              ? slowCommand
+                ? "Ход отправлен — ждём сервер"
+                : "Отправляем ход…"
+              : yourTurn
+                ? "Твой ход"
+                : `Ходит ${current?.nickname ?? "соперник"}`}
+          </h1>
         </div>
         <div className="mini-standings">
           {game.players.map((player) => (
@@ -426,23 +544,27 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
 
       <section className="track-section">
         <div className="track-label page-width">
-          <span>ХВОСТ ПЕЛОТОНА</span>
-          <i />
           <span>ГОЛОВА ГОНКИ</span>
+          <i />
+          <span>ХВОСТ ПЕЛОТОНА</span>
         </div>
         <div className="peloton-scroll">
           <div
             className="peloton"
-            style={{ minWidth: Math.max(760, game.peloton.length * 126 + 180) }}
+            style={{ "--card-count": game.peloton.length } as React.CSSProperties}
           >
-            {Array.from({ length: game.peloton.length + 1 }, (_, displayIndex) => {
-              const index = game.peloton.length - displayIndex;
+            {Array.from({ length: game.peloton.length + 1 }, (_, index) => {
               const placement = legalByIndex.get(index);
-              const card = game.peloton[index - 1];
+              const card = game.peloton[index];
               return (
-                <div className="peloton-unit" key={card?.id ?? "race-head"}>
+                <div className="peloton-unit" key={card?.id ?? "race-tail"}>
                   <button
-                    className={`drop-zone ${placement ? "legal" : ""}`}
+                    className={`drop-zone ${placement ? "legal" : ""} ${
+                      pending?.placement &&
+                      placementToIndex(game.peloton, pending.placement) === index
+                        ? "pending"
+                        : ""
+                    }`}
                     type="button"
                     disabled={!placement}
                     onClick={() => placement && play(placement)}
@@ -454,14 +576,23 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
                     (selected && isEventCard(selected) ? (
                       <button
                         type="button"
-                        className="event-target"
+                        className={`peloton-card event-target ${
+                          pending?.targetCardId === card.id ? "pending" : ""
+                        }`}
+                        disabled={Boolean(pending)}
                         onClick={() => playEvent(card.id)}
                         aria-label={`Применить ${EVENT_NAMES[selected.event].toLowerCase()} к гонщику`}
                       >
-                        <RaceCard card={card} compact position={index} />
+                        <RaceCard card={card} compact position={index + 1} />
                       </button>
                     ) : (
-                      <RaceCard card={card} compact position={index} />
+                      <button
+                        type="button"
+                        className="peloton-card"
+                        aria-label={`${index + 1} место: ${ROLE_NAMES[card.role]}, ${TEAM_NAMES[card.team]}`}
+                      >
+                        <RaceCard card={card} compact position={index + 1} />
+                      </button>
                     ))}
                 </div>
               );
@@ -475,19 +606,25 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
           <div>
             <p className="eyebrow">Твоя рука</p>
             <h2>
-              {selected
-                ? isEventCard(selected)
-                  ? `Выбери гонщика: ${EVENT_NAMES[selected.event].toLowerCase()}`
-                  : `Куда поставить: ${ROLE_NAMES[selected.role].toLowerCase()}?`
-                : yourTurn
-                  ? "Выбери гонщика"
-                  : "Ждём хода соперника"}
+              {pending
+                ? slowCommand
+                  ? "Не нажимай повторно — ход уже принят в обработку"
+                  : "Подтверждаем ход"
+                : selected
+                  ? isEventCard(selected)
+                    ? `Выбери гонщика: ${EVENT_NAMES[selected.event].toLowerCase()}`
+                    : `Куда поставить: ${ROLE_NAMES[selected.role].toLowerCase()}?`
+                  : yourTurn
+                    ? "Выбери гонщика"
+                    : "Ждём хода соперника"}
             </h2>
           </div>
           <p>
-            {selected
-              ? cardHint(selected)
-              : "После хода ты автоматически доберёшь карту из колоды."}
+            {pending && slowCommand
+              ? "Связь медленнее обычного. Команда сохранена и повторится безопасно при reconnect."
+              : selected
+                ? cardHint(selected)
+                : "После хода ты автоматически доберёшь карту из колоды."}
           </p>
         </div>
         <div className="hand-cards">
@@ -496,7 +633,7 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
               type="button"
               key={card.id}
               className={`hand-card-button ${selectedId === card.id ? "selected" : ""}`}
-              disabled={!yourTurn}
+              disabled={!yourTurn || Boolean(pending)}
               onClick={() => setSelectedId(selectedId === card.id ? null : card.id)}
             >
               {isEventCard(card) ? <EventCardView card={card} /> : <RaceCard card={card} />}
@@ -523,7 +660,9 @@ function RaceCard({
 }) {
   return (
     <article
-      className={`race-card ${compact ? "compact" : ""}`}
+      className={`race-card ${compact ? "compact" : ""} ${
+        position && position <= 3 ? `podium-position podium-${position}` : ""
+      }`}
       style={{ "--team": TEAM_COLORS[card.team] } as React.CSSProperties}
     >
       <div className="card-top">
@@ -531,9 +670,13 @@ function RaceCard({
         <strong>{card.number}</strong>
       </div>
       <div className={`cyclist-icon ${card.role}`} aria-hidden="true">
-        <span>●</span>
-        <i>◯</i>
-        <i>◯</i>
+        <svg viewBox="0 0 120 76" focusable="false">
+          <title>Велосипедист</title>
+          <circle cx="27" cy="55" r="17" />
+          <circle cx="93" cy="55" r="17" />
+          <circle className="rider-head" cx="67" cy="12" r="7" />
+          <path d="M27 55 46 30h24l23 25M46 30l17 25H27m36 0 13-32m-13 32h30M58 23l-12 7m30-7 13 3" />
+        </svg>
       </div>
       <div className="card-bottom">
         <strong>{ROLE_NAMES[card.role]}</strong>
@@ -569,7 +712,8 @@ function cardHint(card: HandCard): string {
     return "Смещает выбранного гонщика на две позиции назад, но не дальше хвоста.";
   }
   if (card.role === "sprinter") return "Ставится рядом со своим. Пара спринтеров атакует голову.";
-  if (card.role === "marathoner") return "Ставится позади своего. За спринтером запускает догон.";
+  if (card.role === "marathoner")
+    return "За своим спринтером запускает догон. Два универсала подряд остановят связку между собой.";
   return "Ставится в любой разрыв и может разрушить чужую связку.";
 }
 
@@ -656,8 +800,8 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
             <div>
               <strong>Используй специализацию</strong>
               <p>
-                Спринтеры атакуют парами, марафонцы помогают догонять, универсалы вклиниваются куда
-                угодно.
+                Спринтеры атакуют парами. Связка спринтера с марафонцем догоняет свою группу или
+                обгоняет одного гонщика. Два универсала подряд останавливают её между собой.
               </p>
             </div>
           </li>

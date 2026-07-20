@@ -593,9 +593,12 @@ button:disabled {
   align-items: center;
   gap: 14px;
   margin-bottom: 18px;
-  color: #aaa99f;
-  font-size: 8px;
-  letter-spacing: 0.15em;
+  color: #f4ead5;
+  font:
+    600 14px "Oswald",
+    sans-serif;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
 }
 .track-label i {
   flex: 1;
@@ -603,38 +606,68 @@ button:disabled {
   background: repeating-linear-gradient(90deg, #72736e 0 5px, transparent 5px 10px);
 }
 .peloton-scroll {
-  overflow-x: auto;
-  scrollbar-color: var(--orange) #3b3c38;
-  scrollbar-width: thin;
+  overflow: visible;
   padding: 0 max(22px, calc((100vw - 1180px) / 2));
 }
 .peloton {
   min-height: 220px;
+  width: 100%;
   display: flex;
   align-items: center;
   background-image: linear-gradient(transparent 49%, rgba(255, 255, 255, 0.1) 50%, transparent 51%);
 }
 .peloton-unit {
-  display: flex;
-  align-items: center;
+  position: relative;
+  flex: 1 1 0;
+  min-width: 26px;
+  max-width: 132px;
+  height: 190px;
 }
-.event-target {
+.peloton-unit:last-child {
+  flex: 0 0 28px;
+  min-width: 28px;
+}
+.peloton-unit:nth-last-child(2) {
+  flex: 0 0 118px;
+  min-width: 118px;
+}
+.peloton-card {
+  position: absolute;
+  z-index: 1;
+  top: 13px;
+  left: 14px;
   padding: 0;
   border: 0;
   background: transparent;
-  cursor: crosshair;
-  transition: transform 0.15s;
+  transition:
+    transform 0.16s ease,
+    filter 0.16s ease;
 }
-.event-target:hover,
-.event-target:focus-visible {
-  transform: translateY(-8px);
+.peloton-card:hover,
+.peloton-card:focus-visible {
+  z-index: 100;
+  transform: translateY(-17px) scale(1.04);
+  filter: drop-shadow(0 12px 9px rgba(0, 0, 0, 0.38));
+  outline: 3px solid var(--orange);
+  outline-offset: 3px;
+}
+.event-target {
+  cursor: crosshair;
+}
+.event-target.pending {
+  z-index: 101;
+  transform: translateY(-12px);
   outline: 4px solid var(--orange);
   outline-offset: 3px;
 }
 .drop-zone {
-  flex: 0 0 26px;
-  width: 26px;
+  position: absolute;
+  z-index: 60;
+  top: 13px;
+  left: 0;
+  width: 28px;
   height: 164px;
+  transform: translateX(-50%);
   padding: 0;
   border: 1px dashed transparent;
   background: transparent;
@@ -643,15 +676,24 @@ button:disabled {
     width 0.15s,
     background 0.15s;
 }
+.drop-zone:disabled:not(.pending) {
+  pointer-events: none;
+}
 .drop-zone.legal {
-  width: 42px;
+  width: 34px;
   color: white;
   border-color: rgba(255, 255, 255, 0.45);
   background: rgba(213, 75, 45, 0.22);
   cursor: pointer;
 }
 .drop-zone.legal:hover {
-  width: 58px;
+  width: 42px;
+  background: var(--orange);
+}
+.drop-zone.pending {
+  width: 42px;
+  color: white;
+  border-color: white;
   background: var(--orange);
 }
 .race-card {
@@ -685,6 +727,26 @@ button:disabled {
   height: 164px;
   border-width: 2px;
   box-shadow: 3px 4px 0 rgba(0, 0, 0, 0.22);
+}
+.race-card.podium-position {
+  --podium: #b68a2b;
+  box-shadow:
+    inset 0 7px 0 var(--podium),
+    3px 4px 0 rgba(0, 0, 0, 0.22);
+}
+.race-card.podium-2 {
+  --podium: #aeb5b9;
+}
+.race-card.podium-3 {
+  --podium: #a9663f;
+}
+.race-card.podium-position .card-top span {
+  min-width: 24px;
+  padding: 3px 5px;
+  color: #171815;
+  background: var(--podium);
+  text-align: center;
+  font-size: 10px;
 }
 .event-card {
   --team: #292925;
@@ -762,47 +824,23 @@ button:disabled {
   font-size: 11px;
 }
 .cyclist-icon {
-  position: relative;
   height: 75px;
   color: var(--team);
   transform: rotate(-5deg);
 }
-.cyclist-icon span {
-  position: absolute;
-  left: 66px;
-  top: 0;
-  font-size: 20px;
+.cyclist-icon svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
-.cyclist-icon i {
-  position: absolute;
-  top: 40px;
-  font: normal 38px / 1 sans-serif;
-}
-.cyclist-icon i:nth-child(2) {
-  left: 24px;
-}
-.cyclist-icon i:nth-child(3) {
-  right: 22px;
-}
-.cyclist-icon::before,
-.cyclist-icon::after {
-  content: "";
-  position: absolute;
-  height: 4px;
-  transform-origin: left;
-  background: currentColor;
-}
-.cyclist-icon::before {
-  left: 44px;
-  top: 37px;
-  width: 54px;
-  transform: rotate(-20deg);
-}
-.cyclist-icon::after {
-  left: 62px;
-  top: 21px;
-  width: 42px;
-  transform: rotate(43deg);
+.cyclist-icon .rider-head {
+  fill: currentColor;
+  stroke: none;
 }
 .compact .cyclist-icon {
   transform: scale(0.69) rotate(-5deg);
@@ -1126,6 +1164,31 @@ button:disabled {
   }
   .track-section {
     padding-top: 16px;
+  }
+  .track-label {
+    font-size: 11px;
+  }
+  .peloton-scroll {
+    overflow-x: auto;
+    scrollbar-color: var(--orange) #3b3c38;
+    scrollbar-width: thin;
+  }
+  .peloton {
+    width: max-content;
+    min-width: calc((var(--card-count) * 130px) + 70px);
+  }
+  .peloton-unit {
+    flex: 0 0 130px;
+    min-width: 130px;
+    max-width: 130px;
+  }
+  .peloton-unit:last-child {
+    flex-basis: 42px;
+    min-width: 42px;
+  }
+  .peloton-unit:nth-last-child(2) {
+    flex-basis: 130px;
+    min-width: 130px;
   }
   .hand-heading {
     display: block;

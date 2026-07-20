@@ -3,7 +3,7 @@ import { z } from "zod";
 export const teamIds = ["prima", "neva", "raketa", "luch", "voshod"] as const;
 export const riderRoles = ["sprinter", "allRounder", "marathoner"] as const;
 export const eventTypes = ["injury", "breakdown", "fatigue"] as const;
-export const CURRENT_RULES_VERSION = 2;
+export const CURRENT_RULES_VERSION = 3;
 
 export const teamSchema = z.enum(teamIds);
 export const riderRoleSchema = z.enum(riderRoles);
@@ -127,7 +127,13 @@ export type RoomSnapshot = z.infer<typeof roomSnapshotSchema>;
 export type DomainEvent =
   | { type: "card.played"; playerId: string; card: Card; placement: Placement }
   | { type: "sprinters.attacked"; cardIds: string[] }
-  | { type: "pair.chased"; cardIds: [string, string]; targetCardId: string }
+  | {
+      type: "pair.chased";
+      cardIds: [string, string];
+      reason: "teammate" | "advance" | "all-rounder-barrier";
+      targetCardId: string | null;
+      barrierCardIds?: [string, string];
+    }
   | { type: "event.played"; playerId: string; card: EventCard; targetCardId: string }
   | { type: "rider.injured"; cardId: string }
   | { type: "rider.broken-down"; cardId: string }
