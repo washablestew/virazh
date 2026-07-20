@@ -8,6 +8,7 @@ import fastifyStatic from "@fastify/static";
 import { GameRuleError, publicPlayer } from "@virazh/game-engine";
 import {
   type ClientToServerEvents,
+  CURRENT_RULES_VERSION,
   type GameView,
   playCardCommandSchema,
   type RoomSnapshot,
@@ -43,9 +44,13 @@ function errorMessage(error: unknown): string {
 
 function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
   if (room.game) {
+    if (room.game.rulesVersion !== CURRENT_RULES_VERSION) {
+      throw new GameRuleError("Эта комната создана в старой версии правил. Создайте новую комнату");
+    }
     const you = room.game.players.find((player) => player.id === playerId);
     if (!you) throw new GameRuleError("Игрок не участвует в этой партии");
     const game: GameView = {
+      rulesVersion: room.game.rulesVersion,
       status: room.game.status,
       revision: room.game.revision,
       turnPlayerId: room.game.turnPlayerId,
@@ -54,6 +59,7 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
       you: { ...publicPlayer(you), hand: you.hand },
       peloton: room.game.peloton,
       result: room.game.result,
+      discardCount: room.game.discard.length,
     };
     return { code: room.code, game, updatedAt: room.updatedAt };
   }
@@ -76,6 +82,7 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
     code: room.code,
     updatedAt: room.updatedAt,
     game: {
+      rulesVersion: CURRENT_RULES_VERSION,
       status: "lobby",
       revision: 0,
       turnPlayerId: null,
@@ -84,6 +91,7 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
       you: { ...publicYou, hand: [] },
       peloton: [],
       result: null,
+      discardCount: 0,
     },
   };
 }

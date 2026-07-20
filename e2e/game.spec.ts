@@ -33,7 +33,7 @@ test("двое игроков проводят гонку, переподклю�
   await page.getByRole("button", { name: /Начать гонку/ }).click();
   await expect(page.getByText(/Твой ход|Ходит/).first()).toBeVisible();
 
-  for (let turn = 0; turn < 18; turn += 1) {
+  for (let turn = 0; turn < 22; turn += 1) {
     if (turn === 8) {
       await page.reload();
       await expect(page.getByText(/Твой ход|Ходит/).first()).toBeVisible();
@@ -50,9 +50,12 @@ test("двое игроков проводят гонку, переподклю�
         active = candidate;
     }
     expect(active).not.toBeNull();
-    await active?.locator(".hand-card-button:not([disabled])").first().click();
-    await active?.locator(".drop-zone.legal").first().click();
-    if (turn < 17)
+    const cardButton = active?.locator(".hand-card-button:not([disabled])").first();
+    const isEvent = (await cardButton?.locator(".event-card").count()) === 1;
+    await cardButton?.click();
+    if (isEvent) await active?.locator(".event-target").first().click();
+    else await active?.locator(".drop-zone.legal").first().click();
+    if (turn < 21)
       await expect(
         active?.locator(".hand-card-button.selected") ?? page.locator("body"),
       ).toHaveCount(0);

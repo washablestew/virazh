@@ -2,12 +2,16 @@ import { z } from "zod";
 
 export const teamIds = ["prima", "neva", "raketa", "luch", "voshod"] as const;
 export const riderRoles = ["sprinter", "allRounder", "marathoner"] as const;
+export const eventTypes = ["injury", "breakdown", "fatigue"] as const;
+export const CURRENT_RULES_VERSION = 2;
 
 export const teamSchema = z.enum(teamIds);
 export const riderRoleSchema = z.enum(riderRoles);
 
 export type Team = z.infer<typeof teamSchema>;
 export type RiderRole = z.infer<typeof riderRoleSchema>;
+export const eventTypeSchema = z.enum(eventTypes);
+export type EventType = z.infer<typeof eventTypeSchema>;
 
 export const TEAM_NAMES: Record<Team, string> = {
   prima: "Прима",
@@ -23,6 +27,12 @@ export const ROLE_NAMES: Record<RiderRole, string> = {
   marathoner: "Марафонец",
 };
 
+export const EVENT_NAMES: Record<EventType, string> = {
+  injury: "Травма",
+  breakdown: "Поломка",
+  fatigue: "Усталость",
+};
+
 export const cardSchema = z.object({
   id: z.string().min(1),
   team: teamSchema,
@@ -31,6 +41,20 @@ export const cardSchema = z.object({
 });
 
 export type Card = z.infer<typeof cardSchema>;
+
+export const eventCardSchema = z.object({
+  id: z.string().min(1),
+  type: z.literal("event"),
+  event: eventTypeSchema,
+});
+
+export type EventCard = z.infer<typeof eventCardSchema>;
+export const handCardSchema = z.union([cardSchema, eventCardSchema]);
+export type HandCard = z.infer<typeof handCardSchema>;
+
+export function isEventCard(card: HandCard): card is EventCard {
+  return "type" in card && card.type === "event";
+}
 
 export const playerSchema = z.object({
   id: z.string().uuid(),
@@ -56,7 +80,8 @@ export const playCardCommandSchema = z.object({
   actionId: z.string().uuid(),
   expectedRevision: z.number().int().nonnegative(),
   cardId: z.string().min(1),
-  placement: placementSchema,
+  placement: placementSchema.optional(),
+  targetCardId: z.string().min(1).optional(),
 });
 
 export type PlayCardCommand = z.infer<typeof playCardCommandSchema>;
@@ -71,12 +96,13 @@ export const gameResultSchema = z.object({
 export type GameResult = z.infer<typeof gameResultSchema>;
 
 export const privatePlayerStateSchema = playerSchema.extend({
-  hand: z.array(cardSchema),
+  hand: z.array(handCardSchema),
 });
 
 export type PrivatePlayerState = z.infer<typeof privatePlayerStateSchema>;
 
 export const gameViewSchema = z.object({
+  rulesVersion: z.number().int().positive(),
   status: z.enum(["lobby", "playing", "finished"]),
   revision: z.number().int().nonnegative(),
   turnPlayerId: z.string().uuid().nullable(),
@@ -85,6 +111,7 @@ export const gameViewSchema = z.object({
   you: privatePlayerStateSchema,
   peloton: z.array(cardSchema),
   result: gameResultSchema.nullable(),
+  discardCount: z.number().int().nonnegative(),
 });
 
 export type GameView = z.infer<typeof gameViewSchema>;
@@ -101,6 +128,10 @@ export type DomainEvent =
   | { type: "card.played"; playerId: string; card: Card; placement: Placement }
   | { type: "sprinters.attacked"; cardIds: string[] }
   | { type: "pair.chased"; cardIds: [string, string]; targetCardId: string }
+  | { type: "event.played"; playerId: string; card: EventCard; targetCardId: string }
+  | { type: "rider.injured"; cardId: string }
+  | { type: "rider.broken-down"; cardId: string }
+  | { type: "rider.fatigued"; cardId: string; positions: number }
   | { type: "turn.changed"; playerId: string }
   | { type: "game.finished"; result: GameResult };
 

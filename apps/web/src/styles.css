@@ -618,6 +618,19 @@ button:disabled {
   display: flex;
   align-items: center;
 }
+.event-target {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: crosshair;
+  transition: transform 0.15s;
+}
+.event-target:hover,
+.event-target:focus-visible {
+  transform: translateY(-8px);
+  outline: 4px solid var(--orange);
+  outline-offset: 3px;
+}
 .drop-zone {
   flex: 0 0 26px;
   width: 26px;
@@ -672,6 +685,29 @@ button:disabled {
   height: 164px;
   border-width: 2px;
   box-shadow: 3px 4px 0 rgba(0, 0, 0, 0.22);
+}
+.event-card {
+  --team: #292925;
+  color: var(--ink);
+  background: #f0dfbd;
+}
+.event-card.injury {
+  --team: #a6382d;
+}
+.event-card.breakdown {
+  --team: #555854;
+}
+.event-card.fatigue {
+  --team: #79568f;
+}
+.event-icon {
+  display: grid;
+  place-items: center;
+  min-height: 82px;
+  color: var(--team);
+  font:
+    700 46px "Oswald",
+    sans-serif;
 }
 .card-top,
 .card-bottom {

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getLegalPlacements } from "@virazh/game-engine";
+import { isEventCard } from "@virazh/protocol";
 import { describe, expect, it } from "vitest";
 import { PostgresStore } from "./store";
 
@@ -30,7 +31,8 @@ postgresSuite("PostgreSQL store", () => {
     if (!game?.turnPlayerId) throw new Error("Партия не восстановлена");
     const current = game.players.find((player) => player.id === game.turnPlayerId);
     const card = current?.hand[0];
-    if (!current || !card) throw new Error("Нет карты для тестового хода");
+    if (!current || !card || isEventCard(card))
+      throw new Error("Нет карты гонщика для тестового хода");
     const placement = getLegalPlacements(game.peloton, card.team, card.role)[0];
     if (!placement) throw new Error("Нет допустимой позиции");
     const command = {

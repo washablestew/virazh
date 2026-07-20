@@ -1,14 +1,22 @@
 import type {
   Card,
   DomainEvent,
+  EventCard,
   GameResult,
+  HandCard,
   Placement,
   PlayCardCommand,
   PlayerState,
   RiderRole,
   Team,
 } from "@virazh/protocol";
-import { riderRoles, teamIds } from "@virazh/protocol";
+import {
+  CURRENT_RULES_VERSION,
+  eventTypes,
+  isEventCard,
+  riderRoles,
+  teamIds,
+} from "@virazh/protocol";
 
 export interface EnginePlayer {
   id: string;
@@ -17,11 +25,12 @@ export interface EnginePlayer {
   isHost: boolean;
   connected: boolean;
   ready: boolean;
-  hand: Card[];
-  deck: Card[];
+  hand: HandCard[];
+  deck: HandCard[];
 }
 
 export interface EngineGameState {
+  rulesVersion: number;
   status: "playing" | "finished";
   revision: number;
   turnPlayerId: string | null;
@@ -29,6 +38,7 @@ export interface EngineGameState {
   players: EnginePlayer[];
   peloton: Card[];
   result: GameResult | null;
+  discard: EventCard[];
   acceptedActionIds: string[];
 }
 
@@ -58,6 +68,16 @@ export function createTeamDeck(team: Team): Card[] {
   );
 }
 
+export const EVENT_CARDS_PER_PLAYER: Record<2 | 3 | 4, number> = { 2: 2, 3: 3, 4: 4 };
+
+export function createEventCards(playerId: string, count: number): EventCard[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `event-${playerId}-${index + 1}`,
+    type: "event" as const,
+    event: eventTypes[index % eventTypes.length] ?? "fatigue",
+  }));
+}
+
 export function shuffle<T>(items: readonly T[], random: () => number = Math.random): T[] {
   const result = [...items];
   for (let index = result.length - 1; index > 0; index -= 1) {
@@ -82,19 +102,25 @@ export function createGame(
     throw new GameRuleError("Команды игроков должны быть уникальны");
   }
 
-  const players = participants.map<EnginePlayer>((participant) => {
-    const shuffled = shuffle(createTeamDeck(participant.team), random);
+  const eventCount = EVENT_CARDS_PER_PLAYER[participants.length as 2 | 3 | 4];
+  const players = participants.map<EnginePlayer>((participant, seat) => {
+    const riders = shuffle(createTeamDeck(participant.team), random);
+    const events = createEventCards(participant.id, eventCount).map((card, index) => ({
+      ...card,
+      event: eventTypes[(index + seat) % eventTypes.length] ?? "fatigue",
+    }));
     return {
       ...participant,
       connected: true,
       ready: true,
-      hand: shuffled.slice(0, 3),
-      deck: shuffled.slice(3),
+      hand: riders.slice(0, 3),
+      deck: shuffle([...riders.slice(3), ...events], random),
     };
   });
   const startingIndex = Math.floor(random() * players.length);
 
   return {
+    rulesVersion: CURRENT_RULES_VERSION,
     status: "playing",
     revision: 0,
     turnPlayerId: players[startingIndex]?.id ?? null,
@@ -102,6 +128,7 @@ export function createGame(
     players,
     peloton: [],
     result: null,
+    discard: [],
     acceptedActionIds: [],
   };
 }
@@ -260,6 +287,9 @@ export function applyPlayCard(
     return { state, events: [], duplicate: true };
   }
   if (state.status !== "playing") throw new GameRuleError("Партия уже завершена");
+  if (state.rulesVersion !== CURRENT_RULES_VERSION) {
+    throw new GameRuleError("Эта партия создана в несовместимой версии правил");
+  }
   if (command.expectedRevision !== state.revision) {
     throw new GameRuleError("Состояние партии устарело. Обновите поле и повторите ход");
   }
@@ -271,27 +301,54 @@ export function applyPlayCard(
   const cardIndex = player.hand.findIndex((card) => card.id === command.cardId);
   const card = player.hand[cardIndex];
   if (!card) throw new GameRuleError("Этой карты нет в вашей руке");
-  if (!isLegalPlacement(state.peloton, card, command.placement)) {
-    throw new GameRuleError("Эту карту нельзя положить в выбранную позицию");
-  }
-
-  const insertAt = placementIndex(state.peloton, command.placement);
-  if (insertAt === null) throw new GameRuleError("Опорная карта больше не находится в пелотоне");
   let peloton = [...state.peloton];
-  peloton.splice(insertAt, 0, card);
-
-  const events: DomainEvent[] = [
-    { type: "card.played", playerId, card, placement: command.placement },
-  ];
-  if (card.role === "sprinter") {
-    const attack = resolveSprinterAttack(peloton, card.id);
-    peloton = attack.cards;
-    if (attack.moved.length > 0) events.push({ type: "sprinters.attacked", cardIds: attack.moved });
-  } else if (card.role === "marathoner") {
-    const chase = resolveMarathonChase(peloton, card.id, command.placement);
-    peloton = chase.cards;
-    if (chase.pair && chase.targetCardId) {
-      events.push({ type: "pair.chased", cardIds: chase.pair, targetCardId: chase.targetCardId });
+  const events: DomainEvent[] = [];
+  let playedEvent: EventCard | null = null;
+  if (isEventCard(card)) {
+    const targetIndex = command.targetCardId
+      ? peloton.findIndex((rider) => rider.id === command.targetCardId)
+      : -1;
+    if (targetIndex < 0) throw new GameRuleError("Выберите гонщика для карты события");
+    const target = peloton[targetIndex];
+    if (!target) throw new GameRuleError("Выбранный гонщик больше не находится в пелотоне");
+    playedEvent = card;
+    events.push({ type: "event.played", playerId, card, targetCardId: target.id });
+    if (card.event === "injury") {
+      peloton.splice(targetIndex, 1);
+      events.push({ type: "rider.injured", cardId: target.id });
+    } else if (card.event === "breakdown") {
+      peloton.splice(targetIndex, 1);
+      peloton.push(target);
+      events.push({ type: "rider.broken-down", cardId: target.id });
+    } else {
+      const destination = Math.min(targetIndex + 2, peloton.length - 1);
+      peloton.splice(targetIndex, 1);
+      peloton.splice(destination, 0, target);
+      events.push({
+        type: "rider.fatigued",
+        cardId: target.id,
+        positions: destination - targetIndex,
+      });
+    }
+  } else {
+    if (!command.placement || !isLegalPlacement(state.peloton, card, command.placement)) {
+      throw new GameRuleError("Эту карту нельзя положить в выбранную позицию");
+    }
+    const insertAt = placementIndex(state.peloton, command.placement);
+    if (insertAt === null) throw new GameRuleError("Опорная карта больше не находится в пелотоне");
+    peloton.splice(insertAt, 0, card);
+    events.push({ type: "card.played", playerId, card, placement: command.placement });
+    if (card.role === "sprinter") {
+      const attack = resolveSprinterAttack(peloton, card.id);
+      peloton = attack.cards;
+      if (attack.moved.length > 0)
+        events.push({ type: "sprinters.attacked", cardIds: attack.moved });
+    } else if (card.role === "marathoner") {
+      const chase = resolveMarathonChase(peloton, card.id, command.placement);
+      peloton = chase.cards;
+      if (chase.pair && chase.targetCardId) {
+        events.push({ type: "pair.chased", cardIds: chase.pair, targetCardId: chase.targetCardId });
+      }
     }
   }
 
@@ -315,6 +372,7 @@ export function applyPlayCard(
     players: nextPlayers,
     peloton,
     result,
+    discard: playedEvent ? [...state.discard, playedEvent] : state.discard,
     acceptedActionIds: [...state.acceptedActionIds.slice(-99), command.actionId],
   };
 

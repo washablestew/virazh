@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Card, PlayCardCommand } from "@virazh/protocol";
+import type { Card, EventCard, HandCard, PlayCardCommand } from "@virazh/protocol";
 import { describe, expect, it } from "vitest";
 import {
   applyPlayCard,
@@ -12,8 +12,9 @@ import {
 
 const ids = [randomUUID(), randomUUID()];
 
-function gameWith(peloton: Card[], hand: Card[]): EngineGameState {
+function gameWith(peloton: Card[], hand: HandCard[]): EngineGameState {
   return {
+    rulesVersion: 2,
     status: "playing",
     revision: 2,
     turnPlayerId: ids[0] ?? null,
@@ -42,6 +43,7 @@ function gameWith(peloton: Card[], hand: Card[]): EngineGameState {
     ],
     peloton,
     result: null,
+    discard: [],
     acceptedActionIds: [],
   };
 }
@@ -64,13 +66,17 @@ describe("game engine", () => {
       () => 0,
     );
     expect(
-      game.players.every((player) => player.hand.length === 3 && player.deck.length === 6),
+      game.players.every((player) => player.hand.length === 3 && player.deck.length === 8),
     ).toBe(true);
     expect(
       new Set(
         game.players.flatMap((player) => [...player.hand, ...player.deck]).map((card) => card.id),
       ).size,
-    ).toBe(18);
+    ).toBe(22);
+    expect(game.rulesVersion).toBe(2);
+    expect(game.players.flatMap((player) => player.hand).every((card) => !("type" in card))).toBe(
+      true,
+    );
   });
 
   it("разрешает универсалу любой разрыв, а марафонцу только позиции за своими", () => {
@@ -146,5 +152,37 @@ describe("game engine", () => {
     ]);
     expect(mixed.scores.neva).toBe(6);
     expect(mixed.winner).toBe("neva");
+  });
+
+  it.each([
+    ["injury", ["neva", "neva"]],
+    ["breakdown", ["neva", "neva", "luch"]],
+    ["fatigue", ["neva", "neva", "luch"]],
+  ] as const)("применяет событие %s к выбранному гонщику", (event, expectedTeams) => {
+    const target = createTeamDeck("luch")[0] as Card;
+    const peloton = [target, createTeamDeck("neva")[0] as Card, createTeamDeck("neva")[1] as Card];
+    const eventCard: EventCard = { id: `event-${event}`, type: "event", event };
+    const state = gameWith(peloton, [eventCard]);
+    const result = applyPlayCard(state, ids[0] as string, {
+      actionId: randomUUID(),
+      expectedRevision: 2,
+      cardId: eventCard.id,
+      targetCardId: target.id,
+    });
+    expect(result.state.peloton.map((card) => card.team)).toEqual(expectedTeams);
+    expect(result.state.discard).toEqual([eventCard]);
+    expect(result.events.some((item) => item.type === "event.played")).toBe(true);
+  });
+
+  it("не разрешает сыграть событие без существующей цели", () => {
+    const eventCard: EventCard = { id: "event-injury", type: "event", event: "injury" };
+    expect(() =>
+      applyPlayCard(gameWith([], [eventCard]), ids[0] as string, {
+        actionId: randomUUID(),
+        expectedRevision: 2,
+        cardId: eventCard.id,
+        targetCardId: "missing",
+      }),
+    ).toThrow(/Выберите гонщика/);
   });
 });

@@ -1,6 +1,10 @@
 import { getLegalPlacements } from "@virazh/game-engine";
 import {
   type Card,
+  EVENT_NAMES,
+  type EventCard,
+  type HandCard,
+  isEventCard,
   type Placement,
   ROLE_NAMES,
   type RoomSnapshot,
@@ -367,7 +371,7 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
   const yourTurn = game.turnPlayerId === game.you.id;
   const current = game.players.find((player) => player.id === game.turnPlayerId);
   const legalByIndex = useMemo(() => {
-    if (!selected || !yourTurn) return new Map<number, Placement>();
+    if (!selected || isEventCard(selected) || !yourTurn) return new Map<number, Placement>();
     return new Map(
       getLegalPlacements(game.peloton, selected.team, selected.role).map((placement) => [
         placementToIndex(game.peloton, placement),
@@ -379,12 +383,22 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
   useEffect(() => setSelectedId(null), []);
 
   const play = (placement: Placement) => {
-    if (!selected) return;
+    if (!selected || isEventCard(selected)) return;
     socket.emit("game:play", {
       actionId: crypto.randomUUID(),
       expectedRevision: game.revision,
       cardId: selected.id,
       placement,
+    });
+  };
+
+  const playEvent = (targetCardId: string) => {
+    if (!selected || !isEventCard(selected)) return;
+    socket.emit("game:play", {
+      actionId: crypto.randomUUID(),
+      expectedRevision: game.revision,
+      cardId: selected.id,
+      targetCardId,
     });
   };
 
@@ -412,20 +426,21 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
 
       <section className="track-section">
         <div className="track-label page-width">
-          <span>ГОЛОВА ГОНКИ</span>
-          <i />
           <span>ХВОСТ ПЕЛОТОНА</span>
+          <i />
+          <span>ГОЛОВА ГОНКИ</span>
         </div>
         <div className="peloton-scroll">
           <div
             className="peloton"
             style={{ minWidth: Math.max(760, game.peloton.length * 126 + 180) }}
           >
-            {Array.from({ length: game.peloton.length + 1 }, (_, index) => {
+            {Array.from({ length: game.peloton.length + 1 }, (_, displayIndex) => {
+              const index = game.peloton.length - displayIndex;
               const placement = legalByIndex.get(index);
-              const card = game.peloton[index];
+              const card = game.peloton[index - 1];
               return (
-                <div className="peloton-unit" key={card?.id ?? "finish"}>
+                <div className="peloton-unit" key={card?.id ?? "race-head"}>
                   <button
                     className={`drop-zone ${placement ? "legal" : ""}`}
                     type="button"
@@ -435,7 +450,19 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
                   >
                     <span>+</span>
                   </button>
-                  {card && <RaceCard card={card} compact position={index + 1} />}
+                  {card &&
+                    (selected && isEventCard(selected) ? (
+                      <button
+                        type="button"
+                        className="event-target"
+                        onClick={() => playEvent(card.id)}
+                        aria-label={`Применить ${EVENT_NAMES[selected.event].toLowerCase()} к гонщику`}
+                      >
+                        <RaceCard card={card} compact position={index} />
+                      </button>
+                    ) : (
+                      <RaceCard card={card} compact position={index} />
+                    ))}
                 </div>
               );
             })}
@@ -449,7 +476,9 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
             <p className="eyebrow">Твоя рука</p>
             <h2>
               {selected
-                ? `Куда поставить: ${ROLE_NAMES[selected.role].toLowerCase()}?`
+                ? isEventCard(selected)
+                  ? `Выбери гонщика: ${EVENT_NAMES[selected.event].toLowerCase()}`
+                  : `Куда поставить: ${ROLE_NAMES[selected.role].toLowerCase()}?`
                 : yourTurn
                   ? "Выбери гонщика"
                   : "Ждём хода соперника"}
@@ -457,7 +486,7 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
           </div>
           <p>
             {selected
-              ? roleHint(selected)
+              ? cardHint(selected)
               : "После хода ты автоматически доберёшь карту из колоды."}
           </p>
         </div>
@@ -470,7 +499,7 @@ function Race({ snapshot }: { snapshot: RoomSnapshot }) {
               disabled={!yourTurn}
               onClick={() => setSelectedId(selectedId === card.id ? null : card.id)}
             >
-              <RaceCard card={card} />
+              {isEventCard(card) ? <EventCardView card={card} /> : <RaceCard card={card} />}
             </button>
           ))}
           <div className="deck-counter">
@@ -514,7 +543,31 @@ function RaceCard({
   );
 }
 
-function roleHint(card: Card): string {
+function EventCardView({ card }: { card: EventCard }) {
+  const symbols = { injury: "✚", breakdown: "⚙", fatigue: "–2" } as const;
+  return (
+    <article className={`race-card event-card ${card.event}`}>
+      <div className="card-top">
+        <span>СОБЫТИЕ</span>
+        <strong>{symbols[card.event]}</strong>
+      </div>
+      <div className="event-icon" aria-hidden="true">
+        {symbols[card.event]}
+      </div>
+      <div className="card-bottom">
+        <strong>{EVENT_NAMES[card.event]}</strong>
+        <small>Выбери гонщика</small>
+      </div>
+    </article>
+  );
+}
+
+function cardHint(card: HandCard): string {
+  if (isEventCard(card)) {
+    if (card.event === "injury") return "Убирает выбранного гонщика из пелотона до конца партии.";
+    if (card.event === "breakdown") return "Перемещает выбранного гонщика в хвост пелотона.";
+    return "Смещает выбранного гонщика на две позиции назад, но не дальше хвоста.";
+  }
   if (card.role === "sprinter") return "Ставится рядом со своим. Пара спринтеров атакует голову.";
   if (card.role === "marathoner") return "Ставится позади своего. За спринтером запускает догон.";
   return "Ставится в любой разрыв и может разрушить чужую связку.";
@@ -610,6 +663,16 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
           </li>
           <li>
             <span>03</span>
+            <div>
+              <strong>Разыгрывай события</strong>
+              <p>
+                Травма убирает гонщика, поломка отправляет его в хвост, усталость сдвигает на две
+                позиции назад.
+              </p>
+            </div>
+          </li>
+          <li>
+            <span>04</span>
             <div>
               <strong>Возьми подиум</strong>
               <p>Когда колоды опустеют, первые три гонщика получают 5, 3 и 1 очко.</p>
