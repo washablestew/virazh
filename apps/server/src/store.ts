@@ -1,11 +1,20 @@
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 import {
-  applyPlayCard,
+  type ApplyResult,
+  applyGameAction,
+  continueCircuit,
   createGame,
   type EngineGameState,
   GameRuleError,
+  selectRoster,
 } from "@virazh/game-engine";
-import type { DomainEvent, PlayCardCommand, Team } from "@virazh/protocol";
+import type {
+  DomainEvent,
+  GameActionCommand,
+  GameMode,
+  SelectRosterCommand,
+  Team,
+} from "@virazh/protocol";
 import { and, asc, eq, lt } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
@@ -28,6 +37,7 @@ export interface RoomAggregate {
   id: string;
   code: string;
   status: "lobby" | "playing" | "finished";
+  mode: GameMode;
   updatedAt: string;
   players: LobbyPlayer[];
   game: EngineGameState | null;
@@ -48,12 +58,24 @@ export interface Store {
     secretHash: string,
   ): Promise<{ room: RoomAggregate; playerId: string } | null>;
   selectTeam(code: string, playerId: string, team: Team): Promise<RoomAggregate>;
+  setMode(code: string, playerId: string, mode: GameMode): Promise<RoomAggregate>;
   setReady(code: string, playerId: string, ready: boolean): Promise<RoomAggregate>;
   startGame(code: string, playerId: string): Promise<RoomAggregate>;
-  playCard(
+  gameAction(
     code: string,
     playerId: string,
-    command: PlayCardCommand,
+    command: GameActionCommand,
+  ): Promise<{ room: RoomAggregate; events: DomainEvent[]; duplicate: boolean }>;
+  selectRoster(
+    code: string,
+    playerId: string,
+    command: SelectRosterCommand,
+  ): Promise<{ room: RoomAggregate; events: DomainEvent[]; duplicate: boolean }>;
+  continueGame(
+    code: string,
+    playerId: string,
+    actionId: string,
+    expectedRevision: number,
   ): Promise<{ room: RoomAggregate; events: DomainEvent[]; duplicate: boolean }>;
   getRoom(code: string): Promise<RoomAggregate | null>;
   cleanup(): Promise<void>;
@@ -85,6 +107,7 @@ export class MemoryStore implements Store {
       id: randomUUID(),
       code,
       status: "lobby",
+      mode: "circuit",
       updatedAt: now,
       players: [
         {
@@ -161,6 +184,16 @@ export class MemoryStore implements Store {
     });
   }
 
+  async setMode(code: string, playerId: string, mode: GameMode) {
+    return this.mutate(code, (room) => {
+      assertLobby(room);
+      const host = room.players.find((item) => item.id === playerId);
+      if (!host?.isHost) throw new GameRuleError("Режим выбирает создатель комнаты");
+      room.mode = mode;
+      for (const player of room.players) player.ready = false;
+    });
+  }
+
   async setReady(code: string, playerId: string, ready: boolean) {
     return this.mutate(code, (room) => {
       assertLobby(room);
@@ -185,19 +218,46 @@ export class MemoryStore implements Store {
           team: player.team as Team,
           isHost: player.isHost,
         })),
+        room.mode,
       );
       room.status = "playing";
     });
   }
 
-  async playCard(code: string, playerId: string, command: PlayCardCommand) {
+  async gameAction(code: string, playerId: string, command: GameActionCommand) {
     let events: DomainEvent[] = [];
     let duplicate = false;
     const room = this.mutate(code, (current) => {
       if (!current.game) throw new GameRuleError("Партия ещё не началась");
-      const result = applyPlayCard(current.game, playerId, command);
+      const result = applyGameAction(current.game, playerId, command);
       current.game = result.state;
       current.status = result.state.status;
+      events = result.events;
+      duplicate = result.duplicate;
+    });
+    return { room, events, duplicate };
+  }
+
+  async selectRoster(code: string, playerId: string, command: SelectRosterCommand) {
+    let events: DomainEvent[] = [];
+    let duplicate = false;
+    const room = this.mutate(code, (current) => {
+      if (!current.game) throw new GameRuleError("Партия ещё не началась");
+      const result = selectRoster(current.game, playerId, command);
+      current.game = result.state;
+      events = result.events;
+      duplicate = result.duplicate;
+    });
+    return { room, events, duplicate };
+  }
+
+  async continueGame(code: string, playerId: string, actionId: string, expectedRevision: number) {
+    let events: DomainEvent[] = [];
+    let duplicate = false;
+    const room = this.mutate(code, (current) => {
+      if (!current.game) throw new GameRuleError("Партия ещё не началась");
+      const result = continueCircuit(current.game, playerId, actionId, expectedRevision);
+      current.game = result.state;
       events = result.events;
       duplicate = result.duplicate;
     });
@@ -256,6 +316,7 @@ export class PostgresStore implements Store {
       id: room.id,
       code: room.code,
       status: room.status,
+      mode: room.mode as GameMode,
       updatedAt: room.updatedAt.toISOString(),
       players: players.map((player) => ({
         id: player.id,
@@ -365,6 +426,22 @@ export class PostgresStore implements Store {
     return (await this.loadById(room.id)) as RoomAggregate;
   }
 
+  async setMode(code: string, playerId: string, mode: GameMode) {
+    const room = await this.getRoom(code);
+    if (!room) throw new GameRuleError("Комната не найдена");
+    assertLobby(room);
+    const host = room.players.find((item) => item.id === playerId);
+    if (!host?.isHost) throw new GameRuleError("Режим выбирает создатель комнаты");
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(rooms)
+        .set({ mode, updatedAt: new Date(), expiresAt: expiry() })
+        .where(eq(rooms.id, room.id));
+      await tx.update(roomPlayers).set({ ready: false }).where(eq(roomPlayers.roomId, room.id));
+    });
+    return (await this.loadById(room.id)) as RoomAggregate;
+  }
+
   async setReady(code: string, playerId: string, ready: boolean) {
     const room = await this.getRoom(code);
     const player = room?.players.find((item) => item.id === playerId);
@@ -392,6 +469,7 @@ export class PostgresStore implements Store {
         team: player.team as Team,
         isHost: player.isHost,
       })),
+      room.mode,
     );
     await this.db.transaction(async (tx) => {
       await tx.insert(games).values({ roomId: room.id, state, revision: state.revision });
@@ -403,7 +481,11 @@ export class PostgresStore implements Store {
     return (await this.loadById(room.id)) as RoomAggregate;
   }
 
-  async playCard(code: string, playerId: string, command: PlayCardCommand) {
+  private async mutateGame(
+    code: string,
+    actionId: string,
+    apply: (state: EngineGameState) => ApplyResult,
+  ) {
     const room = await this.getRoom(code);
     if (!room) throw new GameRuleError("Комната не найдена");
     const result = await this.db.transaction(async (tx) => {
@@ -415,7 +497,7 @@ export class PostgresStore implements Store {
         .limit(1);
       const row = rows[0];
       if (!row) throw new GameRuleError("Партия ещё не началась");
-      const applied = applyPlayCard(row.state as EngineGameState, playerId, command);
+      const applied = apply(row.state as EngineGameState);
       if (!applied.duplicate) {
         await tx
           .update(games)
@@ -423,7 +505,7 @@ export class PostgresStore implements Store {
           .where(eq(games.id, row.id));
         await tx.insert(gameEvents).values({
           gameId: row.id,
-          actionId: command.actionId,
+          actionId,
           revision: applied.state.revision,
           payload: applied.events,
         });
@@ -437,6 +519,22 @@ export class PostgresStore implements Store {
     const aggregate = await this.loadById(room.id);
     if (!aggregate) throw new Error("Комната исчезла после хода");
     return { room: aggregate, events: result.events, duplicate: result.duplicate };
+  }
+
+  async gameAction(code: string, playerId: string, command: GameActionCommand) {
+    return this.mutateGame(code, command.actionId, (state) =>
+      applyGameAction(state, playerId, command),
+    );
+  }
+  async selectRoster(code: string, playerId: string, command: SelectRosterCommand) {
+    return this.mutateGame(code, command.actionId, (state) =>
+      selectRoster(state, playerId, command),
+    );
+  }
+  async continueGame(code: string, playerId: string, actionId: string, expectedRevision: number) {
+    return this.mutateGame(code, actionId, (state) =>
+      continueCircuit(state, playerId, actionId, expectedRevision),
+    );
   }
 
   async cleanup() {

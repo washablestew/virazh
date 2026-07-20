@@ -1,270 +1,195 @@
-import { randomUUID } from "node:crypto";
-import type { Card, EventCard, HandCard, PlayCardCommand } from "@virazh/protocol";
 import { describe, expect, it } from "vitest";
 import {
-  applyPlayCard,
-  calculateResult,
+  applyGameAction,
+  continueCircuit,
   createGame,
   createTeamDeck,
-  type EngineGameState,
   getLegalPlacements,
+  resolveRaceTick,
+  selectRoster,
 } from "./index";
 
-const ids = [randomUUID(), randomUUID()];
-
-function gameWith(peloton: Card[], hand: HandCard[]): EngineGameState {
-  return {
-    rulesVersion: 3,
-    status: "playing",
-    revision: 2,
-    turnPlayerId: ids[0] ?? null,
-    turnNumber: 3,
-    players: [
-      {
-        id: ids[0] as string,
-        nickname: "Анна",
-        team: "neva",
-        isHost: true,
-        connected: true,
-        ready: true,
-        hand,
-        deck: [],
-      },
-      {
-        id: ids[1] as string,
-        nickname: "Борис",
-        team: "luch",
-        isHost: false,
-        connected: true,
-        ready: true,
-        hand: [createTeamDeck("luch")[0] as Card],
-        deck: [],
-      },
-    ],
-    peloton,
-    result: null,
-    discard: [],
-    acceptedActionIds: [],
-  };
+const participants = [
+  {
+    id: "00000000-0000-4000-8000-000000000001",
+    nickname: "Анна",
+    team: "prima" as const,
+    isHost: true,
+  },
+  {
+    id: "00000000-0000-4000-8000-000000000002",
+    nickname: "Борис",
+    team: "neva" as const,
+    isHost: false,
+  },
+];
+const fixed = () => 0;
+function must<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("Test fixture is missing");
+  return value;
 }
 
-function command(
-  cardId: string,
-  targetCardId: string | null,
-  side: "before" | "after",
-): PlayCardCommand {
-  return { actionId: randomUUID(), expectedRevision: 2, cardId, placement: { targetCardId, side } };
-}
-
-describe("game engine", () => {
-  it("создаёт равные колоды и выбирает первого игрока", () => {
-    const game = createGame(
-      [
-        { id: ids[0] as string, nickname: "Анна", team: "neva", isHost: true },
-        { id: ids[1] as string, nickname: "Борис", team: "luch", isHost: false },
-      ],
-      () => 0,
-    );
-    expect(
-      game.players.every((player) => player.hand.length === 3 && player.deck.length === 8),
-    ).toBe(true);
-    expect(
-      new Set(
-        game.players.flatMap((player) => [...player.hand, ...player.deck]).map((card) => card.id),
-      ).size,
-    ).toBe(22);
-    expect(game.rulesVersion).toBe(3);
-    expect(game.players.flatMap((player) => player.hand).every((card) => !("type" in card))).toBe(
-      true,
-    );
+describe("rules v4", () => {
+  it("creates circuit and marathon in their correct phases", () => {
+    const circuit = createGame(participants, "circuit", fixed);
+    const marathon = createGame(participants, "marathon", fixed);
+    expect(circuit.phase).toBe("placement");
+    expect(circuit.players[0]?.hand).toHaveLength(3);
+    expect(marathon.phase).toBe("rosterSelection");
+    expect(marathon.players[0]?.rosterOptions).toHaveLength(9);
   });
 
-  it("разрешает универсалу любой разрыв, а марафонцу только позиции за своими", () => {
-    const peloton = [createTeamDeck("neva")[0] as Card, createTeamDeck("luch")[0] as Card];
-    expect(getLegalPlacements(peloton, "neva", "allRounder")).toHaveLength(3);
-    expect(getLegalPlacements(peloton, "neva", "marathoner")).toHaveLength(1);
+  it("never offers the head of a non-empty peloton as a placement", () => {
+    const peloton = [
+      createTeamDeck("neva")[0] as NonNullable<ReturnType<typeof createTeamDeck>[number]>,
+    ];
+    for (const role of ["sprinter", "allRounder", "marathoner"] as const) {
+      expect(
+        getLegalPlacements(peloton, "prima", role).some(
+          (p) => p.targetCardId === peloton[0]?.id && p.side === "before",
+        ),
+      ).toBe(false);
+    }
   });
 
-  it("перемещает соседних спринтеров в голову", () => {
-    const neva = createTeamDeck("neva").filter((card) => card.role === "sprinter");
-    const peloton = [createTeamDeck("luch")[0] as Card, neva[0] as Card];
-    const state = gameWith(peloton, [neva[1] as Card]);
-    const result = applyPlayCard(
+  it("moves a faster enemy rider forward and lowers endurance speeds", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const slow = must(createTeamDeck("prima").find((c) => c.role === "marathoner"));
+    const fast = must(createTeamDeck("neva").find((c) => c.role === "sprinter"));
+    state.peloton = [slow, fast];
+    state.riderRuntime = {
+      [slow.id]: { staminaUsed: 0, gelBonus: 0, speed: 1, sheltered: false },
+      [fast.id]: { staminaUsed: 4, gelBonus: 0, speed: 3, sheltered: false },
+    };
+    const resolved = resolveRaceTick(state);
+    expect(resolved.state.peloton.map((c) => c.id)).toEqual([fast.id, slow.id]);
+    expect(resolved.state.riderRuntime[fast.id]?.speed).toBe(2);
+    expect(resolved.event.type).toBe("tick.resolved");
+  });
+
+  it("shelters a sprinter behind its marathoner", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const deck = createTeamDeck("prima");
+    const marathoner = must(deck.find((c) => c.role === "marathoner"));
+    const sprinter = must(deck.find((c) => c.role === "sprinter"));
+    state.peloton = [marathoner, sprinter];
+    state.riderRuntime = {
+      [marathoner.id]: { staminaUsed: 0, gelBonus: 0, speed: 1, sheltered: false },
+      [sprinter.id]: { staminaUsed: 4, gelBonus: 0, speed: 3, sheltered: false },
+    };
+    const resolved = resolveRaceTick(state).state;
+    expect(resolved.riderRuntime[sprinter.id]).toMatchObject({
+      staminaUsed: 4,
+      speed: 1,
+      sheltered: true,
+    });
+  });
+
+  it("closes a gap when the trailing group is faster", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const slow = must(createTeamDeck("prima").find((c) => c.role === "marathoner"));
+    const fast = must(createTeamDeck("neva").find((c) => c.role === "sprinter"));
+    state.peloton = [slow, fast];
+    state.gapsAfter = [slow.id];
+    state.riderRuntime = {
+      [slow.id]: { staminaUsed: 0, gelBonus: 0, speed: 1, sheltered: false },
+      [fast.id]: { staminaUsed: 0, gelBonus: 0, speed: 3, sheltered: false },
+    };
+    const resolved = resolveRaceTick(state);
+    expect(resolved.state.gapsAfter).toEqual([]);
+    expect(resolved.state.peloton[0]?.id).toBe(fast.id);
+  });
+
+  it("keeps a marathon roster private until six unique riders are selected", () => {
+    const state = createGame(participants, "marathon", fixed);
+    const first = must(state.players[0]);
+    const result = selectRoster(state, first.id, {
+      actionId: "10000000-0000-4000-8000-000000000001",
+      expectedRevision: 0,
+      cardIds: first.rosterOptions.slice(0, 6).map((c) => c.id),
+    });
+    expect(result.state.players[0]?.rosterReady).toBe(true);
+    expect(result.state.phase).toBe("rosterSelection");
+  });
+
+  it("accepts a placement plus pass as one circuit action", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const player = must(state.players.find((p) => p.id === state.turnPlayerId));
+    const card = must(player.hand[0]);
+    const result = applyGameAction(state, player.id, {
+      actionId: "20000000-0000-4000-8000-000000000001",
+      expectedRevision: 0,
+      placement: { cardId: card.id, position: { targetCardId: null, side: "after" } },
+      tactic: { type: "pass" },
+    });
+    expect(result.state.peloton).toHaveLength(1);
+    expect(result.state.revision).toBe(1);
+  });
+
+  it("plays two complete circuit rounds and totals both podiums", () => {
+    let state = createGame(participants, "circuit", fixed);
+    let counter = 1;
+    const playRound = () => {
+      while (state.phase === "placement" || state.phase === "racing") {
+        const player = must(state.players.find((item) => item.id === state.turnPlayerId));
+        const card = player.hand[0];
+        const placement = card
+          ? must(getLegalPlacements(state.peloton, card.team, card.role)[0])
+          : undefined;
+        state = applyGameAction(state, player.id, {
+          actionId: `30000000-0000-4000-8000-${String(counter++).padStart(12, "0")}`,
+          expectedRevision: state.revision,
+          ...(card && placement ? { placement: { cardId: card.id, position: placement } } : {}),
+          tactic: { type: "pass" },
+        }).state;
+      }
+    };
+    playRound();
+    expect(state.phase).toBe("roundResult");
+    state = continueCircuit(
       state,
-      ids[0] as string,
-      command((neva[1] as Card).id, (neva[0] as Card).id, "after"),
-    );
-    expect(result.state.peloton.slice(0, 2).map((card) => card.team)).toEqual(["neva", "neva"]);
-    expect(result.events.some((event) => event.type === "sprinters.attacked")).toBe(true);
-  });
-
-  it("связка спринтер-марафонец догоняет ближайшего своего гонщика без каскада", () => {
-    const deck = createTeamDeck("neva");
-    const sprinters = deck.filter((card) => card.role === "sprinter");
-    const marathoner = deck.find((card) => card.role === "marathoner") as Card;
-    const blocker = createTeamDeck("luch")[0] as Card;
-    const state = gameWith([sprinters[0] as Card, blocker, sprinters[1] as Card], [marathoner]);
-    const result = applyPlayCard(
-      state,
-      ids[0] as string,
-      command(marathoner.id, (sprinters[1] as Card).id, "after"),
-    );
-    expect(result.state.peloton.slice(0, 3).map((card) => card.team)).toEqual([
-      "neva",
-      "neva",
-      "neva",
-    ]);
-    expect(result.events.filter((event) => event.type === "pair.chased")).toHaveLength(1);
-    expect(result.events.filter((event) => event.type === "sprinters.attacked")).toHaveLength(0);
-  });
-
-  it("без своего гонщика впереди связка обгоняет одного гонщика", () => {
-    const sprinter = createTeamDeck("neva")[0] as Card;
-    const marathoner = createTeamDeck("neva").find((card) => card.role === "marathoner") as Card;
-    const rival = createTeamDeck("luch")[0] as Card;
-    const result = applyPlayCard(
-      gameWith([rival, sprinter], [marathoner]),
-      ids[0] as string,
-      command(marathoner.id, sprinter.id, "after"),
-    );
-    expect(result.state.peloton.map((card) => card.id)).toEqual([
-      sprinter.id,
-      marathoner.id,
-      rival.id,
-    ]);
-    expect(result.events).toContainEqual({
-      type: "pair.chased",
-      cardIds: [sprinter.id, marathoner.id],
-      reason: "advance",
-      targetCardId: null,
-    });
-  });
-
-  it("не двигает связку, если спринтер уже находится в голове", () => {
-    const sprinter = createTeamDeck("neva")[0] as Card;
-    const marathoner = createTeamDeck("neva").find((card) => card.role === "marathoner") as Card;
-    const result = applyPlayCard(
-      gameWith([sprinter], [marathoner]),
-      ids[0] as string,
-      command(marathoner.id, sprinter.id, "after"),
-    );
-    expect(result.state.peloton.map((card) => card.id)).toEqual([sprinter.id, marathoner.id]);
-    expect(result.events.some((event) => event.type === "pair.chased")).toBe(false);
-  });
-
-  it("обгоняет одного универсала по пути к своей группе", () => {
-    const neva = createTeamDeck("neva");
-    const teammate = neva[1] as Card;
-    const sprinter = neva[0] as Card;
-    const marathoner = neva.find((card) => card.role === "marathoner") as Card;
-    const allRounder = createTeamDeck("luch").find((card) => card.role === "allRounder") as Card;
-    const result = applyPlayCard(
-      gameWith([teammate, allRounder, sprinter], [marathoner]),
-      ids[0] as string,
-      command(marathoner.id, sprinter.id, "after"),
-    );
-    expect(result.state.peloton.map((card) => card.id)).toEqual([
-      teammate.id,
-      sprinter.id,
-      marathoner.id,
-      allRounder.id,
-    ]);
-  });
-
-  it("встраивается между двумя универсалами и не обгоняет переднего", () => {
-    const neva = createTeamDeck("neva");
-    const teammate = neva[1] as Card;
-    const sprinter = neva[0] as Card;
-    const marathoner = neva.find((card) => card.role === "marathoner") as Card;
-    const allRounders = createTeamDeck("luch").filter((card) => card.role === "allRounder");
-    const front = allRounders[0] as Card;
-    const rear = allRounders[1] as Card;
-    const result = applyPlayCard(
-      gameWith([teammate, front, rear, sprinter], [marathoner]),
-      ids[0] as string,
-      command(marathoner.id, sprinter.id, "after"),
-    );
-    expect(result.state.peloton.map((card) => card.id)).toEqual([
-      teammate.id,
-      front.id,
-      sprinter.id,
-      marathoner.id,
-      rear.id,
-    ]);
-    expect(result.events).toContainEqual({
-      type: "pair.chased",
-      cardIds: [sprinter.id, marathoner.id],
-      reason: "all-rounder-barrier",
-      targetCardId: teammate.id,
-      barrierCardIds: [front.id, rear.id],
-    });
-  });
-
-  it("отклоняет устаревший ход и повторно принимает уже записанный actionId без изменений", () => {
-    const card = createTeamDeck("neva")[0] as Card;
-    const state = gameWith([], [card]);
-    expect(() =>
-      applyPlayCard(state, ids[0] as string, {
-        ...command(card.id, null, "after"),
-        expectedRevision: 1,
-      }),
-    ).toThrow(/устарело/);
-    const actionId = randomUUID();
-    const duplicate = applyPlayCard({ ...state, acceptedActionIds: [actionId] }, ids[0] as string, {
-      actionId,
-      expectedRevision: 2,
-      cardId: card.id,
-      placement: { targetCardId: null, side: "after" },
-    });
-    expect(duplicate.duplicate).toBe(true);
-    expect(duplicate.state).toBe(
-      state.acceptedActionIds.includes(actionId) ? state : duplicate.state,
+      participants[0]?.id ?? "",
+      "40000000-0000-4000-8000-000000000001",
+      state.revision,
+      fixed,
+    ).state;
+    playRound();
+    expect(state.status).toBe("finished");
+    expect(state.result?.rounds).toHaveLength(2);
+    expect(Object.values(state.result?.scores ?? {}).reduce((sum, points) => sum + points, 0)).toBe(
+      18,
     );
   });
 
-  it("считает подиум 5–3–1 и абсолютную победу", () => {
-    const neva = createTeamDeck("neva");
-    const absolute = calculateResult(neva);
-    expect(absolute.scores.neva).toBe(9);
-    expect(absolute.absoluteVictory).toBe(true);
-    const mixed = calculateResult([
-      neva[0] as Card,
-      createTeamDeck("luch")[0] as Card,
-      neva[1] as Card,
-    ]);
-    expect(mixed.scores.neva).toBe(6);
-    expect(mixed.winner).toBe("neva");
-  });
-
-  it.each([
-    ["injury", ["neva", "neva"]],
-    ["breakdown", ["neva", "neva", "luch"]],
-    ["fatigue", ["neva", "neva", "luch"]],
-  ] as const)("применяет событие %s к выбранному гонщику", (event, expectedTeams) => {
-    const target = createTeamDeck("luch")[0] as Card;
-    const peloton = [target, createTeamDeck("neva")[0] as Card, createTeamDeck("neva")[1] as Card];
-    const eventCard: EventCard = { id: `event-${event}`, type: "event", event };
-    const state = gameWith(peloton, [eventCard]);
-    const result = applyPlayCard(state, ids[0] as string, {
-      actionId: randomUUID(),
-      expectedRevision: 2,
-      cardId: eventCard.id,
-      targetCardId: target.id,
-    });
-    expect(result.state.peloton.map((card) => card.team)).toEqual(expectedTeams);
-    expect(result.state.discard).toEqual([eventCard]);
-    expect(result.events.some((item) => item.type === "event.played")).toBe(true);
-  });
-
-  it("не разрешает сыграть событие без существующей цели", () => {
-    const eventCard: EventCard = { id: "event-injury", type: "event", event: "injury" };
-    expect(() =>
-      applyPlayCard(gameWith([], [eventCard]), ids[0] as string, {
-        actionId: randomUUID(),
-        expectedRevision: 2,
-        cardId: eventCard.id,
-        targetCardId: "missing",
-      }),
-    ).toThrow(/Выберите гонщика/);
+  it("plays a marathon from private rosters through ten racing ticks", () => {
+    let state = createGame(participants, "marathon", fixed);
+    let counter = 1;
+    for (const participant of participants) {
+      const player = must(state.players.find((item) => item.id === participant.id));
+      state = selectRoster(state, player.id, {
+        actionId: `50000000-0000-4000-8000-${String(counter++).padStart(12, "0")}`,
+        expectedRevision: state.revision,
+        cardIds: player.rosterOptions.slice(0, 6).map((card) => card.id),
+      }).state;
+    }
+    expect(state.phase).toBe("placement");
+    while (state.phase === "placement" || state.phase === "racing") {
+      const player = must(state.players.find((item) => item.id === state.turnPlayerId));
+      const card = state.phase === "placement" ? must(player.hand[0]) : undefined;
+      const placement = card
+        ? must(getLegalPlacements(state.peloton, card.team, card.role)[0])
+        : undefined;
+      state = applyGameAction(state, player.id, {
+        actionId: `60000000-0000-4000-8000-${String(counter++).padStart(12, "0")}`,
+        expectedRevision: state.revision,
+        ...(card && placement ? { placement: { cardId: card.id, position: placement } } : {}),
+        ...(state.mode === "circuit" || state.phase === "racing"
+          ? { tactic: { type: "pass" as const } }
+          : {}),
+      }).state;
+    }
+    expect(state.status).toBe("finished");
+    expect(state.tick).toBe(10);
+    expect(state.result?.rounds).toHaveLength(1);
   });
 });

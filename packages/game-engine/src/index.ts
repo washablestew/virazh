@@ -2,19 +2,26 @@ import type {
   Card,
   DomainEvent,
   EventCard,
+  GameActionCommand,
+  GameMode,
+  GamePhase,
   GameResult,
-  HandCard,
+  Movement,
   Placement,
-  PlayCardCommand,
   PlayerState,
   RiderRole,
+  RiderRuntime,
+  SelectRosterCommand,
+  Tactic,
   Team,
 } from "@virazh/protocol";
 import {
   CURRENT_RULES_VERSION,
+  EVENT_NAMES,
   eventTypes,
-  isEventCard,
+  ROLE_NAMES,
   riderRoles,
+  TEAM_NAMES,
   teamIds,
 } from "@virazh/protocol";
 
@@ -25,36 +32,54 @@ export interface EnginePlayer {
   isHost: boolean;
   connected: boolean;
   ready: boolean;
-  hand: HandCard[];
-  deck: HandCard[];
+  hand: Card[];
+  deck: Card[];
+  eventHand: EventCard[];
+  rosterOptions: Card[];
+  rosterReady: boolean;
+  placedCount: number;
 }
-
+export interface RoundResult {
+  round: number;
+  podium: [Card, Card, Card];
+  scores: Record<Team, number>;
+}
 export interface EngineGameState {
   rulesVersion: number;
   status: "playing" | "finished";
+  mode: GameMode;
+  phase: GamePhase;
   revision: number;
   turnPlayerId: string | null;
   turnNumber: number;
+  startingPlayerIndex: number;
+  actionsInCycle: number;
+  round: number;
+  tick: number;
   players: EnginePlayer[];
   peloton: Card[];
+  riderRuntime: Record<string, RiderRuntime>;
+  gapsAfter: string[];
+  cumulativeScores: Record<Team, number>;
+  roundResults: RoundResult[];
   result: GameResult | null;
   discard: EventCard[];
   acceptedActionIds: string[];
+  pendingMovements: Movement[];
+  pendingMessages: string[];
+  eventFeed: string[];
 }
-
 export interface GameParticipant {
   id: string;
   nickname: string;
   team: Team;
   isHost: boolean;
 }
-
 export interface ApplyResult {
   state: EngineGameState;
   events: DomainEvent[];
   duplicate: boolean;
 }
-
 export class GameRuleError extends Error {
   constructor(message: string) {
     super(message);
@@ -62,356 +87,605 @@ export class GameRuleError extends Error {
   }
 }
 
+const emptyScores = (): Record<Team, number> =>
+  Object.fromEntries(teamIds.map((team) => [team, 0])) as Record<Team, number>;
 export function createTeamDeck(team: Team): Card[] {
   return riderRoles.flatMap((role) =>
     [1, 2, 3].map((number) => ({ id: `${team}-${role}-${number}`, team, role, number })),
   );
 }
-
-export const EVENT_CARDS_PER_PLAYER: Record<2 | 3 | 4, number> = { 2: 2, 3: 3, 4: 4 };
-
-export function createEventCards(playerId: string, count: number): EventCard[] {
+export const EVENT_CARDS_PER_PLAYER: Record<2 | 3 | 4, number> = { 2: 3, 3: 4, 4: 5 };
+export function createEventCards(playerId: string, count: number, offset = 0): EventCard[] {
+  const harmfulEvents = eventTypes.filter((event) => event !== "gel");
   return Array.from({ length: count }, (_, index) => ({
     id: `event-${playerId}-${index + 1}`,
     type: "event" as const,
-    event: eventTypes[index % eventTypes.length] ?? "fatigue",
+    event:
+      index === count - 1
+        ? "gel"
+        : (harmfulEvents[(index + offset) % harmfulEvents.length] ?? "fatigue"),
   }));
 }
-
 export function shuffle<T>(items: readonly T[], random: () => number = Math.random): T[] {
   const result = [...items];
-  for (let index = result.length - 1; index > 0; index -= 1) {
+  for (let index = result.length - 1; index > 0; index--) {
     const swapIndex = Math.floor(random() * (index + 1));
-    const current = result[index];
-    const swap = result[swapIndex];
-    if (current === undefined || swap === undefined) continue;
-    result[index] = swap;
-    result[swapIndex] = current;
+    [result[index], result[swapIndex]] = [result[swapIndex] as T, result[index] as T];
   }
   return result;
 }
 
+function setupCircuitPlayer(player: EnginePlayer, random: () => number): EnginePlayer {
+  const riders = shuffle(createTeamDeck(player.team), random);
+  return {
+    ...player,
+    hand: riders.slice(0, 3),
+    deck: riders.slice(3),
+    rosterOptions: [],
+    rosterReady: true,
+    placedCount: 0,
+  };
+}
+function resetEvents(
+  player: EnginePlayer,
+  count: number,
+  seat: number,
+  random: () => number,
+): EnginePlayer {
+  return { ...player, eventHand: shuffle(createEventCards(player.id, count, seat), random) };
+}
 export function createGame(
   participants: GameParticipant[],
+  mode: GameMode = "circuit",
   random: () => number = Math.random,
 ): EngineGameState {
-  if (participants.length < 2 || participants.length > 4) {
+  if (participants.length < 2 || participants.length > 4)
     throw new GameRuleError("Для старта нужны от 2 до 4 игроков");
-  }
-  if (new Set(participants.map((player) => player.team)).size !== participants.length) {
+  if (new Set(participants.map((p) => p.team)).size !== participants.length)
     throw new GameRuleError("Команды игроков должны быть уникальны");
-  }
-
   const eventCount = EVENT_CARDS_PER_PLAYER[participants.length as 2 | 3 | 4];
-  const players = participants.map<EnginePlayer>((participant, seat) => {
-    const riders = shuffle(createTeamDeck(participant.team), random);
-    const events = createEventCards(participant.id, eventCount).map((card, index) => ({
-      ...card,
-      event: eventTypes[(index + seat) % eventTypes.length] ?? "fatigue",
-    }));
-    return {
-      ...participant,
-      connected: true,
-      ready: true,
-      hand: riders.slice(0, 3),
-      deck: shuffle([...riders.slice(3), ...events], random),
-    };
-  });
-  const startingIndex = Math.floor(random() * players.length);
-
+  let players = participants.map<EnginePlayer>((p, seat) =>
+    resetEvents(
+      {
+        ...p,
+        connected: true,
+        ready: true,
+        hand: [],
+        deck: [],
+        eventHand: [],
+        rosterOptions: mode === "marathon" ? createTeamDeck(p.team) : [],
+        rosterReady: mode === "circuit",
+        placedCount: 0,
+      },
+      eventCount,
+      seat,
+      random,
+    ),
+  );
+  if (mode === "circuit") players = players.map((p) => setupCircuitPlayer(p, random));
+  const startingPlayerIndex = Math.floor(random() * players.length);
   return {
     rulesVersion: CURRENT_RULES_VERSION,
     status: "playing",
+    mode,
+    phase: mode === "marathon" ? "rosterSelection" : "placement",
     revision: 0,
-    turnPlayerId: players[startingIndex]?.id ?? null,
+    turnPlayerId: mode === "marathon" ? null : (players[startingPlayerIndex]?.id ?? null),
     turnNumber: 1,
+    startingPlayerIndex,
+    actionsInCycle: 0,
+    round: 1,
+    tick: 0,
     players,
     peloton: [],
+    riderRuntime: {},
+    gapsAfter: [],
+    cumulativeScores: emptyScores(),
+    roundResults: [],
     result: null,
     discard: [],
     acceptedActionIds: [],
+    pendingMovements: [],
+    pendingMessages: [],
+    eventFeed: [],
   };
 }
 
 function placementIndex(peloton: Card[], placement: Placement): number | null {
   if (peloton.length === 0) return placement.targetCardId === null ? 0 : null;
-  if (placement.targetCardId === null) return null;
-  const targetIndex = peloton.findIndex((card) => card.id === placement.targetCardId);
-  if (targetIndex < 0) return null;
-  return placement.side === "before" ? targetIndex : targetIndex + 1;
+  if (!placement.targetCardId) return null;
+  const target = peloton.findIndex((card) => card.id === placement.targetCardId);
+  return target < 0 ? null : placement.side === "before" ? target : target + 1;
 }
-
 function canonicalPlacement(peloton: Card[], index: number): Placement {
   if (peloton.length === 0) return { targetCardId: null, side: "after" };
-  if (index === 0) return { targetCardId: peloton[0]?.id ?? null, side: "before" };
-  return { targetCardId: peloton[index - 1]?.id ?? null, side: "after" };
+  return index === 0
+    ? { targetCardId: peloton[0]?.id ?? null, side: "before" }
+    : { targetCardId: peloton[index - 1]?.id ?? null, side: "after" };
 }
-
 export function getLegalPlacements(peloton: Card[], team: Team, role: RiderRole): Placement[] {
   if (peloton.length === 0) return [{ targetCardId: null, side: "after" }];
-
-  const ownIndices = peloton.flatMap((card, index) => (card.team === team ? [index] : []));
+  const own = peloton.flatMap((card, index) => (card.team === team ? [index] : []));
   const indices = new Set<number>();
-
-  if (role === "allRounder") {
-    for (let index = 0; index <= peloton.length; index += 1) indices.add(index);
-  } else if (ownIndices.length === 0) {
-    if (role === "sprinter") indices.add(0);
-    indices.add(peloton.length);
-  } else if (role === "sprinter") {
-    for (const index of ownIndices) {
-      indices.add(index);
+  if (role === "allRounder")
+    for (let index = 1; index <= peloton.length; index++) indices.add(index);
+  else if (own.length === 0) indices.add(peloton.length);
+  else if (role === "sprinter")
+    for (const index of own) {
+      if (index > 0) indices.add(index);
       indices.add(index + 1);
     }
-  } else {
-    for (const index of ownIndices) indices.add(index + 1);
-  }
-
-  return [...indices]
-    .sort((left, right) => left - right)
-    .map((index) => canonicalPlacement(peloton, index));
+  else for (const index of own) indices.add(index + 1);
+  return [...indices].sort((a, b) => a - b).map((index) => canonicalPlacement(peloton, index));
 }
-
 function isLegalPlacement(peloton: Card[], card: Card, placement: Placement): boolean {
-  const requestedIndex = placementIndex(peloton, placement);
-  if (requestedIndex === null) return false;
-  return getLegalPlacements(peloton, card.team, card.role).some(
-    (legal) => placementIndex(peloton, legal) === requestedIndex,
+  const requested = placementIndex(peloton, placement);
+  return (
+    requested !== null &&
+    getLegalPlacements(peloton, card.team, card.role).some(
+      (legal) => placementIndex(peloton, legal) === requested,
+    )
   );
 }
-
-function resolveSprinterAttack(
-  peloton: Card[],
-  cardId: string,
-): { cards: Card[]; moved: string[] } {
-  const playedIndex = peloton.findIndex((card) => card.id === cardId);
-  const played = peloton[playedIndex];
-  if (played?.role !== "sprinter") return { cards: peloton, moved: [] };
-
-  let start = playedIndex;
-  let end = playedIndex;
-  while (
-    start > 0 &&
-    peloton[start - 1]?.team === played.team &&
-    peloton[start - 1]?.role === "sprinter"
-  ) {
-    start -= 1;
+function baseSpeed(role: RiderRole, staminaUsed: number): number {
+  if (role === "marathoner") return 1;
+  if (role === "allRounder") return staminaUsed >= 5 ? 1 : 2;
+  return staminaUsed >= 10 ? 1 : staminaUsed >= 5 ? 2 : 3;
+}
+function runtimeFor(state: EngineGameState, card: Card): RiderRuntime {
+  return (
+    state.riderRuntime[card.id] ?? {
+      staminaUsed: 0,
+      gelBonus: 0,
+      speed: baseSpeed(card.role, 0),
+      sheltered: false,
+    }
+  );
+}
+function isSheltered(peloton: Card[], gaps: Set<string>, index: number): boolean {
+  const card = peloton[index];
+  const front = peloton[index - 1];
+  return (
+    card?.role === "sprinter" &&
+    front?.role === "marathoner" &&
+    card.team === front.team &&
+    !gaps.has(front.id)
+  );
+}
+function effectiveSpeeds(state: EngineGameState): Record<string, number> {
+  return Object.fromEntries(
+    state.peloton.map((card, index) => {
+      const runtime = runtimeFor(state, card);
+      const sheltered = isSheltered(state.peloton, new Set(state.gapsAfter), index);
+      return [
+        card.id,
+        (sheltered ? 1 : baseSpeed(card.role, runtime.staminaUsed)) + runtime.gelBonus,
+      ];
+    }),
+  );
+}
+function movementMessages(
+  before: Card[],
+  after: Card[],
+  speeds: Record<string, number>,
+): { movements: Movement[]; messages: string[] } {
+  const movements: Movement[] = [];
+  const messages: string[] = [];
+  for (const card of after) {
+    const from = before.findIndex((item) => item.id === card.id);
+    const to = after.findIndex((item) => item.id === card.id);
+    if (from >= 0 && to >= 0 && from !== to) {
+      movements.push({ cardId: card.id, from, to, reason: "overtake" });
+      if (to < from)
+        messages.push(
+          `${ROLE_NAMES[card.role]} ${TEAM_NAMES[card.team]}: ${from + 1} → ${to + 1}, скорость ${speeds[card.id] ?? 1}`,
+        );
+    }
   }
-  while (
-    end < peloton.length - 1 &&
-    peloton[end + 1]?.team === played.team &&
-    peloton[end + 1]?.role === "sprinter"
-  ) {
-    end += 1;
-  }
-  if (end - start + 1 < 2 || start === 0) return { cards: peloton, moved: [] };
-
-  const group = peloton.slice(start, end + 1);
-  return {
-    cards: [...group, ...peloton.slice(0, start), ...peloton.slice(end + 1)],
-    moved: group.map((card) => card.id),
-  };
+  return { movements, messages };
 }
 
-function resolveMarathonChase(
-  peloton: Card[],
-  cardId: string,
-  placement: Placement,
-): {
-  cards: Card[];
-  pair: [string, string] | null;
-  reason: "teammate" | "advance" | "all-rounder-barrier" | null;
-  targetCardId: string | null;
-  barrierCardIds?: [string, string];
+export function resolveRaceTick(state: EngineGameState): {
+  state: EngineGameState;
+  event: DomainEvent;
 } {
-  if (placement.side !== "after" || !placement.targetCardId) {
-    return { cards: peloton, pair: null, reason: null, targetCardId: null };
-  }
-  const marathonIndex = peloton.findIndex((card) => card.id === cardId);
-  const marathoner = peloton[marathonIndex];
-  const anchorIndex = peloton.findIndex((card) => card.id === placement.targetCardId);
-  const anchor = peloton[anchorIndex];
-  if (
-    marathoner?.role !== "marathoner" ||
-    !anchor ||
-    anchor.role !== "sprinter" ||
-    anchor.team !== marathoner.team ||
-    marathonIndex !== anchorIndex + 1
-  ) {
-    return { cards: peloton, pair: null, reason: null, targetCardId: null };
-  }
-
-  let targetIndex = anchorIndex - 1;
-  while (targetIndex >= 0 && peloton[targetIndex]?.team !== marathoner.team) targetIndex -= 1;
-  const target = peloton[targetIndex];
-
-  if (!target && anchorIndex === 0) {
-    return { cards: peloton, pair: null, reason: null, targetCardId: null };
-  }
-
-  let insertionIndex = target ? targetIndex + 1 : anchorIndex - 1;
-  let reason: "teammate" | "advance" | "all-rounder-barrier" = target ? "teammate" : "advance";
-  let barrierCardIds: [string, string] | undefined;
-
-  const lastBarrierRearIndex = target ? targetIndex + 2 : anchorIndex - 1;
-  for (let rearIndex = anchorIndex - 1; rearIndex >= lastBarrierRearIndex; rearIndex -= 1) {
-    const rear = peloton[rearIndex];
-    const front = peloton[rearIndex - 1];
-    if (rear?.role === "allRounder" && front?.role === "allRounder") {
-      insertionIndex = rearIndex;
-      reason = "all-rounder-barrier";
-      barrierCardIds = [front.id, rear.id];
-      break;
+  const before = [...state.peloton];
+  const speeds = effectiveSpeeds(state);
+  const gaps = new Set(state.gapsAfter);
+  const messages = [...state.pendingMessages];
+  for (let index = 0; index < state.peloton.length - 1; index++) {
+    const front = state.peloton[index];
+    const back = state.peloton[index + 1];
+    if (front && back && gaps.has(front.id) && (speeds[back.id] ?? 1) > (speeds[front.id] ?? 1)) {
+      gaps.delete(front.id);
+      messages.push(`${TEAM_NAMES[back.team]} закрывает разрыв`);
     }
   }
-
-  const pair: [Card, Card] = [anchor, marathoner];
-  const withoutPair = peloton.filter(
-    (_, index) => index !== anchorIndex && index !== marathonIndex,
-  );
-  withoutPair.splice(insertionIndex, 0, ...pair);
-  return {
-    cards: withoutPair,
-    pair: [anchor.id, marathoner.id],
-    reason,
-    targetCardId: target?.id ?? null,
-    ...(barrierCardIds ? { barrierCardIds } : {}),
-  };
-}
-
-export function calculateResult(peloton: Card[]): GameResult {
-  const podium = peloton.slice(0, 3);
-  if (podium.length !== 3) throw new GameRuleError("Для подиума нужны три гонщика");
-  const scores = Object.fromEntries(teamIds.map((team) => [team, 0])) as Record<Team, number>;
-  const points = [5, 3, 1] as const;
-  podium.forEach((card, index) => {
-    scores[card.team] += points[index] ?? 0;
-  });
-  const winner = [...teamIds].sort((left, right) => {
-    const difference = scores[right] - scores[left];
-    if (difference !== 0) return difference;
-    return (
-      podium.findIndex((card) => card.team === left) -
-      podium.findIndex((card) => card.team === right)
-    );
-  })[0];
-  if (!winner) throw new GameRuleError("Не удалось определить победителя");
-  return {
-    podium: podium as [Card, Card, Card],
-    scores,
-    winner,
-    absoluteVictory: podium.every((card) => card.team === winner),
-  };
-}
-
-export function applyPlayCard(
-  state: EngineGameState,
-  playerId: string,
-  command: PlayCardCommand,
-): ApplyResult {
-  if (state.acceptedActionIds.includes(command.actionId)) {
-    return { state, events: [], duplicate: true };
-  }
-  if (state.status !== "playing") throw new GameRuleError("Партия уже завершена");
-  if (state.rulesVersion !== CURRENT_RULES_VERSION) {
-    throw new GameRuleError("Эта партия создана в несовместимой версии правил");
-  }
-  if (command.expectedRevision !== state.revision) {
-    throw new GameRuleError("Состояние партии устарело. Обновите поле и повторите ход");
-  }
-  if (state.turnPlayerId !== playerId) throw new GameRuleError("Сейчас ход другого игрока");
-
-  const playerIndex = state.players.findIndex((player) => player.id === playerId);
-  const player = state.players[playerIndex];
-  if (!player) throw new GameRuleError("Игрок не найден");
-  const cardIndex = player.hand.findIndex((card) => card.id === command.cardId);
-  const card = player.hand[cardIndex];
-  if (!card) throw new GameRuleError("Этой карты нет в вашей руке");
-  let peloton = [...state.peloton];
-  const events: DomainEvent[] = [];
-  let playedEvent: EventCard | null = null;
-  if (isEventCard(card)) {
-    const targetIndex = command.targetCardId
-      ? peloton.findIndex((rider) => rider.id === command.targetCardId)
-      : -1;
-    if (targetIndex < 0) throw new GameRuleError("Выберите гонщика для карты события");
-    const target = peloton[targetIndex];
-    if (!target) throw new GameRuleError("Выбранный гонщик больше не находится в пелотоне");
-    playedEvent = card;
-    events.push({ type: "event.played", playerId, card, targetCardId: target.id });
-    if (card.event === "injury") {
-      peloton.splice(targetIndex, 1);
-      events.push({ type: "rider.injured", cardId: target.id });
-    } else if (card.event === "breakdown") {
-      peloton.splice(targetIndex, 1);
-      peloton.push(target);
-      events.push({ type: "rider.broken-down", cardId: target.id });
-    } else {
-      const destination = Math.min(targetIndex + 2, peloton.length - 1);
-      peloton.splice(targetIndex, 1);
-      peloton.splice(destination, 0, target);
-      events.push({
-        type: "rider.fatigued",
-        cardId: target.id,
-        positions: destination - targetIndex,
-      });
-    }
-  } else {
-    if (!command.placement || !isLegalPlacement(state.peloton, card, command.placement)) {
-      throw new GameRuleError("Эту карту нельзя положить в выбранную позицию");
-    }
-    const insertAt = placementIndex(state.peloton, command.placement);
-    if (insertAt === null) throw new GameRuleError("Опорная карта больше не находится в пелотоне");
-    peloton.splice(insertAt, 0, card);
-    events.push({ type: "card.played", playerId, card, placement: command.placement });
-    if (card.role === "sprinter") {
-      const attack = resolveSprinterAttack(peloton, card.id);
-      peloton = attack.cards;
-      if (attack.moved.length > 0)
-        events.push({ type: "sprinters.attacked", cardIds: attack.moved });
-    } else if (card.role === "marathoner") {
-      const chase = resolveMarathonChase(peloton, card.id, command.placement);
-      peloton = chase.cards;
-      if (chase.pair && chase.reason) {
-        events.push({
-          type: "pair.chased",
-          cardIds: chase.pair,
-          reason: chase.reason,
-          targetCardId: chase.targetCardId,
-          ...(chase.barrierCardIds ? { barrierCardIds: chase.barrierCardIds } : {}),
-        });
+  const peloton = [...state.peloton];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let index = 1; index < peloton.length; index++) {
+      const front = peloton[index - 1];
+      const back = peloton[index];
+      if (!front || !back || gaps.has(front.id) || front.team === back.team) continue;
+      if ((speeds[back.id] ?? 1) > (speeds[front.id] ?? 1)) {
+        peloton[index - 1] = back;
+        peloton[index] = front;
+        changed = true;
       }
     }
   }
+  const movement = movementMessages(before, peloton, speeds);
+  const riderRuntime = { ...state.riderRuntime };
+  const gapSet = gaps;
+  for (let index = 0; index < peloton.length; index++) {
+    const card = peloton[index] as Card;
+    const previous = runtimeFor(state, card);
+    const sheltered = isSheltered(peloton, gapSet, index);
+    const staminaUsed =
+      card.role === "marathoner" || (card.role === "sprinter" && sheltered)
+        ? previous.staminaUsed
+        : previous.staminaUsed + 1;
+    const speed = (sheltered ? 1 : baseSpeed(card.role, staminaUsed)) + previous.gelBonus;
+    riderRuntime[card.id] = { ...previous, staminaUsed, speed, sheltered };
+    if (card.role === "sprinter" && sheltered)
+      messages.push(
+        `Спринтер ${TEAM_NAMES[card.team]} остался за марафонцем — выносливость сохранена`,
+      );
+    if (speed < previous.speed)
+      messages.push(
+        `${ROLE_NAMES[card.role]} ${TEAM_NAMES[card.team]}: скорость снижена до ${speed}`,
+      );
+  }
+  const allMovements = [...state.pendingMovements, ...movement.movements];
+  const allMessages = [...messages, ...movement.messages].slice(-12);
+  const tick = state.tick + 1;
+  return {
+    state: {
+      ...state,
+      peloton,
+      gapsAfter: [...gaps],
+      riderRuntime,
+      tick,
+      pendingMovements: [],
+      pendingMessages: [],
+      eventFeed: [...state.eventFeed, ...allMessages].slice(-5),
+    },
+    event: { type: "tick.resolved", tick, movements: allMovements, messages: allMessages },
+  };
+}
 
-  const nextPlayers = state.players.map((item, index) => {
-    if (index !== playerIndex) return item;
-    const hand = item.hand.filter((held) => held.id !== card.id);
-    const deck = [...item.deck];
-    const drawn = deck.shift();
-    if (drawn) hand.push(drawn);
-    return { ...item, hand, deck };
+function scoreRound(state: EngineGameState): {
+  result: GameResult;
+  cumulativeScores: Record<Team, number>;
+  roundResults: RoundResult[];
+} {
+  const podium = state.peloton.slice(0, 3) as [Card, Card, Card];
+  if (podium.length !== 3) throw new GameRuleError("Для подиума нужны три гонщика");
+  const scores = emptyScores();
+  [5, 3, 1].forEach((points, index) => {
+    const card = podium[index];
+    if (card) scores[card.team] += points;
   });
-  const finished = nextPlayers.every((item) => item.hand.length === 0 && item.deck.length === 0);
-  const nextPlayer = nextPlayers[(playerIndex + 1) % nextPlayers.length];
-  const result = finished ? calculateResult(peloton) : null;
-  const nextState: EngineGameState = {
+  const cumulativeScores = { ...state.cumulativeScores };
+  for (const team of teamIds) cumulativeScores[team] += scores[team];
+  const roundResults = [...state.roundResults, { round: state.round, podium, scores }];
+  const winner = [...teamIds].sort(
+    (a, b) =>
+      cumulativeScores[b] - cumulativeScores[a] ||
+      podium.findIndex((c) => c.team === a) - podium.findIndex((c) => c.team === b),
+  )[0] as Team;
+  return {
+    cumulativeScores,
+    roundResults,
+    result: {
+      podium,
+      scores: cumulativeScores,
+      winner,
+      absoluteVictory: podium.every((c) => c.team === winner),
+      rounds: roundResults,
+    },
+  };
+}
+function assertCommand(
+  state: EngineGameState,
+  playerId: string,
+  actionId: string,
+  expectedRevision: number,
+): boolean {
+  if (state.acceptedActionIds.includes(actionId)) return true;
+  if (state.status !== "playing") throw new GameRuleError("Партия уже завершена");
+  if (state.rulesVersion !== CURRENT_RULES_VERSION)
+    throw new GameRuleError("Несовместимая версия правил");
+  if (state.revision !== expectedRevision)
+    throw new GameRuleError("Состояние партии устарело. Повторите ход");
+  if (state.turnPlayerId !== playerId) throw new GameRuleError("Сейчас ход другого игрока");
+  return false;
+}
+function applyTactic(
+  state: EngineGameState,
+  player: EnginePlayer,
+  tactic: Tactic,
+): EngineGameState {
+  if (tactic.type === "pass") return state;
+  if (tactic.type === "swap") {
+    const frontIndex = state.peloton.findIndex((c) => c.id === tactic.frontCardId);
+    const backIndex = state.peloton.findIndex((c) => c.id === tactic.backCardId);
+    const front = state.peloton[frontIndex];
+    const back = state.peloton[backIndex];
+    if (
+      !front ||
+      !back ||
+      backIndex !== frontIndex + 1 ||
+      front.team !== player.team ||
+      back.team !== player.team
+    )
+      throw new GameRuleError("Можно менять только двух соседних гонщиков своей команды");
+    if (state.gapsAfter.includes(front.id))
+      throw new GameRuleError("Нельзя менять гонщиков через разрыв");
+    const peloton = [...state.peloton];
+    peloton[frontIndex] = back;
+    peloton[backIndex] = front;
+    const gapsAfter = new Set(state.gapsAfter);
+    if (back.role === "sprinter" && front.role === "marathoner") gapsAfter.add(back.id);
+    return {
+      ...state,
+      peloton,
+      gapsAfter: [...gapsAfter],
+      pendingMovements: [
+        ...state.pendingMovements,
+        { cardId: back.id, from: backIndex, to: frontIndex, reason: "swap" },
+        { cardId: front.id, from: frontIndex, to: backIndex, reason: "swap" },
+      ],
+      pendingMessages: [
+        ...state.pendingMessages,
+        `${TEAM_NAMES[player.team]} меняет гонщиков местами${gapsAfter.has(back.id) ? " и создаёт разрыв" : ""}`,
+      ],
+    };
+  }
+  const eventIndex = player.eventHand.findIndex((c) => c.id === tactic.cardId);
+  const event = player.eventHand[eventIndex];
+  const targetIndex = state.peloton.findIndex((c) => c.id === tactic.targetCardId);
+  const target = state.peloton[targetIndex];
+  if (!event || !target) throw new GameRuleError("Карта события или гонщик не найдены");
+  if (event.event === "gel" && target.team !== player.team)
+    throw new GameRuleError("Гель можно применить только к своему гонщику");
+  const players = state.players.map((p) =>
+    p.id === player.id ? { ...p, eventHand: p.eventHand.filter((c) => c.id !== event.id) } : p,
+  );
+  const peloton = [...state.peloton];
+  const riderRuntime = { ...state.riderRuntime };
+  const pendingMovements = [...state.pendingMovements];
+  if (event.event === "injury") {
+    peloton.splice(targetIndex, 1);
+    delete riderRuntime[target.id];
+    pendingMovements.push({ cardId: target.id, from: targetIndex, to: -1, reason: "injury" });
+  } else if (event.event === "breakdown") {
+    peloton.splice(targetIndex, 1);
+    peloton.push(target);
+    pendingMovements.push({
+      cardId: target.id,
+      from: targetIndex,
+      to: peloton.length - 1,
+      reason: "breakdown",
+    });
+  } else if (event.event === "fatigue") {
+    const to = Math.min(targetIndex + 2, peloton.length - 1);
+    peloton.splice(targetIndex, 1);
+    peloton.splice(to, 0, target);
+    pendingMovements.push({ cardId: target.id, from: targetIndex, to, reason: "fatigue" });
+  } else {
+    const current = runtimeFor(state, target);
+    riderRuntime[target.id] = {
+      ...current,
+      gelBonus: current.gelBonus + 1,
+      speed: current.speed + 1,
+    };
+  }
+  return {
     ...state,
-    status: finished ? "finished" : "playing",
-    revision: state.revision + 1,
-    turnPlayerId: finished ? null : (nextPlayer?.id ?? null),
-    turnNumber: state.turnNumber + (finished ? 0 : 1),
-    players: nextPlayers,
+    players,
     peloton,
-    result,
-    discard: playedEvent ? [...state.discard, playedEvent] : state.discard,
+    riderRuntime,
+    discard: [...state.discard, event],
+    gapsAfter: state.gapsAfter.filter(
+      (id) => peloton.some((c) => c.id === id) && peloton.at(-1)?.id !== id,
+    ),
+    pendingMovements,
+    pendingMessages: [
+      ...state.pendingMessages,
+      `${EVENT_NAMES[event.event]}: ${ROLE_NAMES[target.role]} ${TEAM_NAMES[target.team]}`,
+    ],
+  };
+}
+
+export function applyGameAction(
+  state: EngineGameState,
+  playerId: string,
+  command: GameActionCommand,
+): ApplyResult {
+  if (assertCommand(state, playerId, command.actionId, command.expectedRevision))
+    return { state, events: [], duplicate: true };
+  if (state.phase !== "placement" && state.phase !== "racing")
+    throw new GameRuleError("Сейчас нельзя выполнять игровой ход");
+  const playerIndex = state.players.findIndex((p) => p.id === playerId);
+  const player = state.players[playerIndex];
+  if (!player) throw new GameRuleError("Игрок не найден");
+  let next = structuredClone(state);
+  const events: DomainEvent[] = [];
+  const placementRequired = state.phase === "placement";
+  if (placementRequired) {
+    if (!command.placement) throw new GameRuleError("Сначала выложите гонщика");
+    const card = player.hand.find((c) => c.id === command.placement?.cardId);
+    if (!card) throw new GameRuleError("Этой карты нет в вашей руке");
+    if (!isLegalPlacement(next.peloton, card, command.placement.position))
+      throw new GameRuleError("Гонщика нельзя поставить в эту позицию");
+    const at = placementIndex(next.peloton, command.placement.position);
+    if (at === null) throw new GameRuleError("Позиция больше не существует");
+    next.peloton.splice(at, 0, card);
+    next.riderRuntime[card.id] = {
+      staminaUsed: 0,
+      gelBonus: 0,
+      speed: baseSpeed(card.role, 0),
+      sheltered: false,
+    };
+    next.players[playerIndex] = {
+      ...(next.players[playerIndex] as EnginePlayer),
+      hand: player.hand.filter((c) => c.id !== card.id),
+      placedCount: player.placedCount + 1,
+    };
+    const updated = next.players[playerIndex] as EnginePlayer;
+    const drawn = updated.deck[0];
+    if (drawn)
+      next.players[playerIndex] = {
+        ...updated,
+        hand: [...updated.hand, drawn],
+        deck: updated.deck.slice(1),
+      };
+    events.push({ type: "card.played", playerId, card, placement: command.placement.position });
+  } else if (command.placement) throw new GameRuleError("Все гонщики уже на трассе");
+  if (state.mode === "circuit" || state.phase === "racing")
+    next = applyTactic(
+      next,
+      next.players[playerIndex] as EnginePlayer,
+      command.tactic ?? { type: "pass" },
+    );
+  else if (command.tactic) throw new GameRuleError("В расстановке марафона тактика ещё недоступна");
+
+  next.actionsInCycle += 1;
+  next.turnNumber += 1;
+  const cycleComplete = next.actionsInCycle >= next.players.length;
+  if (!cycleComplete)
+    next.turnPlayerId = next.players[(playerIndex + 1) % next.players.length]?.id ?? null;
+  else {
+    next.actionsInCycle = 0;
+    next.turnPlayerId = next.players[next.startingPlayerIndex]?.id ?? null;
+    if (state.mode === "marathon" && state.phase === "placement") {
+      if (next.players.every((p) => p.placedCount >= 6)) {
+        next.phase = "racing";
+        next.tick = 0;
+        next.pendingMessages.push("Расстановка завершена — гонка началась");
+      }
+    } else {
+      const resolved = resolveRaceTick(next);
+      next = resolved.state;
+      events.push(resolved.event);
+      if (next.mode === "circuit" && next.tick >= 9 && next.phase === "placement")
+        next.phase = "racing";
+      if (next.tick >= 10) {
+        const scored = scoreRound(next);
+        next.cumulativeScores = scored.cumulativeScores;
+        next.roundResults = scored.roundResults;
+        next.result = scored.result;
+        if (next.mode === "circuit" && next.round === 1) {
+          next.phase = "roundResult";
+          next.turnPlayerId = null;
+          events.push({ type: "round.finished", round: 1, result: scored.result });
+        } else {
+          next.phase = "finished";
+          next.status = "finished";
+          next.turnPlayerId = null;
+          events.push({ type: "game.finished", result: scored.result });
+        }
+      }
+    }
+  }
+  next.revision += 1;
+  next.acceptedActionIds = [...next.acceptedActionIds.slice(-99), command.actionId];
+  if (next.turnPlayerId) events.push({ type: "turn.changed", playerId: next.turnPlayerId });
+  return { state: next, events, duplicate: false };
+}
+
+export function selectRoster(
+  state: EngineGameState,
+  playerId: string,
+  command: SelectRosterCommand,
+): ApplyResult {
+  if (state.acceptedActionIds.includes(command.actionId))
+    return { state, events: [], duplicate: true };
+  if (state.mode !== "marathon" || state.phase !== "rosterSelection")
+    throw new GameRuleError("Состав сейчас выбирать нельзя");
+  if (state.revision !== command.expectedRevision)
+    throw new GameRuleError("Состояние партии устарело");
+  const index = state.players.findIndex((p) => p.id === playerId);
+  const player = state.players[index];
+  if (!player) throw new GameRuleError("Игрок не найден");
+  if (
+    new Set(command.cardIds).size !== 6 ||
+    !command.cardIds.every((id) => player.rosterOptions.some((c) => c.id === id))
+  )
+    throw new GameRuleError("Выберите шесть разных гонщиков своей команды");
+  const players = state.players.map((p) =>
+    p.id === playerId
+      ? {
+          ...p,
+          hand: command.cardIds.map((id) => p.rosterOptions.find((c) => c.id === id) as Card),
+          rosterReady: true,
+        }
+      : p,
+  );
+  const ready = players.every((p) => p.rosterReady);
+  const next: EngineGameState = {
+    ...state,
+    players,
+    phase: ready ? "placement" : state.phase,
+    turnPlayerId: ready ? (players[state.startingPlayerIndex]?.id ?? null) : null,
+    revision: state.revision + 1,
     acceptedActionIds: [...state.acceptedActionIds.slice(-99), command.actionId],
   };
+  return {
+    state: next,
+    events:
+      ready && next.turnPlayerId ? [{ type: "turn.changed", playerId: next.turnPlayerId }] : [],
+    duplicate: false,
+  };
+}
 
-  if (result) events.push({ type: "game.finished", result });
-  else if (nextState.turnPlayerId)
-    events.push({ type: "turn.changed", playerId: nextState.turnPlayerId });
-  return { state: nextState, events, duplicate: false };
+export function continueCircuit(
+  state: EngineGameState,
+  playerId: string,
+  actionId: string,
+  expectedRevision: number,
+  random: () => number = Math.random,
+): ApplyResult {
+  if (state.acceptedActionIds.includes(actionId)) return { state, events: [], duplicate: true };
+  if (state.mode !== "circuit" || state.phase !== "roundResult" || state.round !== 1)
+    throw new GameRuleError("Следующий круг сейчас начать нельзя");
+  if (state.revision !== expectedRevision) throw new GameRuleError("Состояние партии устарело");
+  const host = state.players.find((p) => p.id === playerId);
+  if (!host?.isHost) throw new GameRuleError("Следующий круг запускает создатель комнаты");
+  const eventCount = EVENT_CARDS_PER_PLAYER[state.players.length as 2 | 3 | 4];
+  const startingPlayerIndex = (state.startingPlayerIndex + 1) % state.players.length;
+  const players = state.players.map((p, seat) =>
+    setupCircuitPlayer(resetEvents({ ...p, eventHand: [] }, eventCount, seat, random), random),
+  );
+  const next: EngineGameState = {
+    ...state,
+    phase: "placement",
+    result: null,
+    revision: state.revision + 1,
+    round: 2,
+    tick: 0,
+    turnNumber: state.turnNumber + 1,
+    startingPlayerIndex,
+    actionsInCycle: 0,
+    turnPlayerId: players[startingPlayerIndex]?.id ?? null,
+    players,
+    peloton: [],
+    riderRuntime: {},
+    gapsAfter: [],
+    discard: [],
+    pendingMovements: [],
+    pendingMessages: [],
+    eventFeed: ["Начался второй круг"],
+    acceptedActionIds: [...state.acceptedActionIds.slice(-99), actionId],
+  };
+  return {
+    state: next,
+    events: next.turnPlayerId ? [{ type: "turn.changed", playerId: next.turnPlayerId }] : [],
+    duplicate: false,
+  };
 }
 
 export function publicPlayer(player: EnginePlayer): PlayerState {
@@ -423,6 +697,12 @@ export function publicPlayer(player: EnginePlayer): PlayerState {
     connected: player.connected,
     handCount: player.hand.length,
     deckCount: player.deck.length,
+    eventCount: player.eventHand.length,
+    rosterReady: player.rosterReady,
+    placedCount: player.placedCount,
     isHost: player.isHost,
   };
 }
+
+// Compatibility export used by a few external tests; all new clients use applyGameAction.
+export const applyPlayCard = applyGameAction;

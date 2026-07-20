@@ -29,6 +29,7 @@ export const rooms = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     code: varchar("code", { length: 6 }).notNull(),
     status: roomStatus("status").notNull().default("lobby"),
+    mode: varchar("mode", { length: 16 }).notNull().default("circuit"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),

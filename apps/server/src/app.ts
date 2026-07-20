@@ -10,9 +10,11 @@ import {
   type ClientToServerEvents,
   CURRENT_RULES_VERSION,
   type GameView,
-  playCardCommandSchema,
+  gameActionCommandSchema,
+  gameModeSchema,
   type RoomSnapshot,
   type ServerToClientEvents,
+  selectRosterCommandSchema,
   teamSchema,
 } from "@virazh/protocol";
 import { parse as parseCookie } from "cookie";
@@ -52,14 +54,27 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
     const game: GameView = {
       rulesVersion: room.game.rulesVersion,
       status: room.game.status,
+      mode: room.game.mode,
+      phase: room.game.phase,
       revision: room.game.revision,
       turnPlayerId: room.game.turnPlayerId,
       turnNumber: room.game.turnNumber,
+      round: room.game.round,
+      tick: room.game.tick,
       players: room.game.players.map(publicPlayer),
-      you: { ...publicPlayer(you), hand: you.hand },
+      you: {
+        ...publicPlayer(you),
+        hand: you.hand,
+        eventHand: you.eventHand,
+        rosterOptions: room.game.phase === "rosterSelection" ? you.rosterOptions : [],
+      },
       peloton: room.game.peloton,
+      riderRuntime: room.game.riderRuntime,
+      gapsAfter: room.game.gapsAfter,
       result: room.game.result,
       discardCount: room.game.discard.length,
+      eventFeed: room.game.eventFeed,
+      cumulativeScores: room.game.cumulativeScores,
     };
     return { code: room.code, game, updatedAt: room.updatedAt };
   }
@@ -74,6 +89,9 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
     connected: player.connected,
     handCount: 0,
     deckCount: 0,
+    eventCount: 0,
+    rosterReady: false,
+    placedCount: 0,
     isHost: player.isHost,
   }));
   const publicYou = players.find((player) => player.id === playerId);
@@ -84,14 +102,22 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
     game: {
       rulesVersion: CURRENT_RULES_VERSION,
       status: "lobby",
+      mode: room.mode,
+      phase: "lobby",
       revision: 0,
       turnPlayerId: null,
       turnNumber: 0,
+      round: 1,
+      tick: 0,
       players,
-      you: { ...publicYou, hand: [] },
+      you: { ...publicYou, hand: [], eventHand: [], rosterOptions: [] },
       peloton: [],
+      riderRuntime: {},
+      gapsAfter: [],
       result: null,
       discardCount: 0,
+      eventFeed: [],
+      cumulativeScores: { prima: 0, neva: 0, raketa: 0, luch: 0, voshod: 0 },
     },
   };
 }
@@ -214,6 +240,17 @@ export async function buildApp(options: AppOptions = {}) {
       }
     });
 
+    socket.on("lobby:set-mode", async (payload) => {
+      try {
+        const mode = gameModeSchema.parse(payload.mode);
+        const code = socket.data.code as string;
+        const room = await store.setMode(code, socket.data.playerId as string, mode);
+        await emitSnapshots(code, room);
+      } catch (error) {
+        socket.emit("command:rejected", { message: errorMessage(error) });
+      }
+    });
+
     socket.on("lobby:set-ready", async ({ ready }) => {
       try {
         const code = socket.data.code as string;
@@ -238,17 +275,66 @@ export async function buildApp(options: AppOptions = {}) {
       }
     });
 
-    socket.on("game:play", async (payload) => {
+    const publishResult = async (
+      code: string,
+      actionId: string,
+      result: Awaited<ReturnType<Store["gameAction"]>>,
+    ) => {
+      socket.emit("command:accepted", { actionId, revision: result.room.game?.revision ?? 0 });
+      for (const event of result.events) io.to(`room:${code}`).emit("game:event", event);
+      await emitSnapshots(code, result.room);
+    };
+
+    socket.on("game:action", async (payload) => {
       try {
-        const command = playCardCommandSchema.parse(payload);
+        const command = gameActionCommandSchema.parse(payload);
         const code = socket.data.code as string;
-        const result = await store.playCard(code, socket.data.playerId as string, command);
-        socket.emit("command:accepted", {
-          actionId: command.actionId,
-          revision: result.room.game?.revision ?? command.expectedRevision,
+        await publishResult(
+          code,
+          command.actionId,
+          await store.gameAction(code, socket.data.playerId as string, command),
+        );
+      } catch (error) {
+        socket.emit("command:rejected", {
+          actionId: payload?.actionId,
+          message: errorMessage(error),
         });
-        for (const event of result.events) io.to(`room:${code}`).emit("game:event", event);
-        await emitSnapshots(code, result.room);
+      }
+    });
+
+    socket.on("game:select-roster", async (payload) => {
+      try {
+        const command = selectRosterCommandSchema.parse(payload);
+        const code = socket.data.code as string;
+        await publishResult(
+          code,
+          command.actionId,
+          await store.selectRoster(code, socket.data.playerId as string, command),
+        );
+      } catch (error) {
+        socket.emit("command:rejected", {
+          actionId: payload?.actionId,
+          message: errorMessage(error),
+        });
+      }
+    });
+
+    socket.on("game:continue", async (payload) => {
+      try {
+        const parsed = z
+          .object({ actionId: z.string().uuid(), expectedRevision: z.number().int().nonnegative() })
+          .parse(payload);
+        const code = socket.data.code as string;
+        await publishResult(
+          code,
+          parsed.actionId,
+          await store.continueGame(
+            code,
+            socket.data.playerId as string,
+            parsed.actionId,
+            parsed.expectedRevision,
+          ),
+        );
       } catch (error) {
         socket.emit("command:rejected", {
           actionId: payload?.actionId,
