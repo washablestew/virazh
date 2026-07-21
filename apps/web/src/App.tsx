@@ -547,6 +547,10 @@ function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
   const [pending, setPending] = useState<CircuitCommand | null>(null);
   const [slow, setSlow] = useState(false);
   const [feedOpen, setFeedOpen] = useState(false);
+  const [tickEvent, setTickEvent] = useState<Extract<
+    DomainEvent,
+    { type: "tick.resolved" }
+  > | null>(null);
   const yourTurn = game.turnPlayerId === game.you.id;
   const current = game.players.find((player) => player.id === game.turnPlayerId);
   const selected = game.you.hand.find((card) => card.id === selectedId);
@@ -554,6 +558,20 @@ function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
   const selectedEvent = selected && isEventCard(selected) ? selected : undefined;
   const flip = useFlip(game.revision, game.revision === 0);
   const blocked = Boolean(pending) || flip.animating;
+  useEffect(() => {
+    let clearTimer: number | undefined;
+    const handler = (event: DomainEvent) => {
+      if (event.type !== "tick.resolved") return;
+      setTickEvent(event);
+      if (clearTimer) window.clearTimeout(clearTimer);
+      clearTimer = window.setTimeout(() => setTickEvent(null), 1100);
+    };
+    socket.on("game:event", handler);
+    return () => {
+      if (clearTimer) window.clearTimeout(clearTimer);
+      socket.off("game:event", handler);
+    };
+  }, []);
   const legalByIndex = useMemo(
     () =>
       !selectedRider || !yourTurn || blocked
@@ -700,6 +718,14 @@ function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
               const card = game.peloton[index];
               const previous = game.peloton[index - 1];
               const pairGap = swapGap === index;
+              const formation = game.sprintFormations.find((candidate) => {
+                const boundary = candidate.cardIds.indexOf(card?.id ?? "");
+                return (
+                  boundary > 0 &&
+                  candidate.cardIds[boundary - 1] === previous?.id &&
+                  (candidate.type === "pair" || boundary === 1)
+                );
+              });
               return (
                 <div className="peloton-segment" key={card?.id ?? `tail-${index}`}>
                   <div className="placement-slot">
@@ -727,12 +753,24 @@ function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
                     {previous && game.gapsAfter.includes(previous.id) && (
                       <span className="gap-marker">РАЗРЫВ</span>
                     )}
+                    {formation && !placement && !pairGap && (
+                      <span
+                        className={`formation-marker ${formation.type} ${formation.status}`}
+                        title={
+                          formation.status === "spent"
+                            ? "Бонус уже использован"
+                            : "Построение готово"
+                        }
+                      >
+                        {formation.type === "trio" ? "СПРИНТЕРСКИЙ ПОЕЗД" : "СВЯЗКА"}
+                      </span>
+                    )}
                   </div>
                   {card && (
                     <button
                       ref={flip.register(card.id)}
                       type="button"
-                      className={`peloton-card ${swapFirst === card.id || swapSecond === card.id ? "swap-selected" : ""} ${selectedEvent && (selectedEvent.event === "gel" ? card.team === game.you.team : card.team !== game.you.team) ? "event-target" : ""}`}
+                      className={`peloton-card ${swapFirst === card.id || swapSecond === card.id ? "swap-selected" : ""} ${selectedEvent && (selectedEvent.event === "gel" ? card.team === game.you.team : card.team !== game.you.team) ? "event-target" : ""} ${tickEvent?.formations.some((effect) => effect.cardIds.includes(card.id)) ? "formation-active" : ""}`}
                       disabled={!yourTurn || blocked}
                       onClick={() =>
                         selectedEvent ? playEvent(card) : chooseSwapCard(card, index)
@@ -744,6 +782,7 @@ function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
                         position={index + 1}
                         runtime={game.riderRuntime[card.id]}
                         leader={index === 0}
+                        speedOverride={tickEvent?.effectiveSpeeds[card.id]}
                       />
                     </button>
                   )}
@@ -1155,11 +1194,13 @@ function RaceCard({
   position,
   runtime,
   leader = false,
+  speedOverride,
 }: {
   card: Card;
   compact?: boolean;
   position?: number;
   leader?: boolean;
+  speedOverride?: number | undefined;
   runtime?:
     | { speed: number; staminaUsed: number; gelBonus: number; sheltered: boolean }
     | undefined;
@@ -1185,7 +1226,7 @@ function RaceCard({
     >
       <div className="card-top">
         <span>{position ? String(position).padStart(2, "0") : TEAM_NAMES[card.team]}</span>
-        <strong>СКР {runtime?.speed ?? initialSpeed}</strong>
+        <strong>СКР {speedOverride ?? runtime?.speed ?? initialSpeed}</strong>
       </div>
       <div className={`cyclist-icon ${card.role}`} aria-hidden="true">
         <svg viewBox="0 0 120 76">
@@ -1282,7 +1323,7 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
         <button className="modal-close" type="button" onClick={onClose}>
           ×
         </button>
-        <p className="eyebrow">Правила версии 5</p>
+        <p className="eyebrow">Правила версии 6</p>
         <h2>Как проходит гонка</h2>
         <ol>
           <li>
@@ -1300,7 +1341,9 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
             <div>
               <strong>Следи за скоростью</strong>
               <p>
-                Спринтер быстрее всех, но теряет темп. За своим марафонцем он бережёт выносливость.
+                Гонщик с большей скоростью обгоняет более медленных чужих и своих. При равной
+                скорости порядок не меняется. Спринтер на колесе у своего марафонца не обгоняет его
+                и бережёт выносливость.
               </p>
             </div>
           </li>
@@ -1309,8 +1352,9 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
             <div>
               <strong>Меняй тактику</strong>
               <p>
-                Обменивай соседних своих гонщиков, применяй события или пасуй. После полного круга
-                действий движется весь пелотон.
+                Два соседних свежих спринтера одной команды делают рывок через ближайшего соперника.
+                Три спринтера образуют поезд и получают +1 к скорости на такт. Обе связки тратят
+                дополнительную выносливость.
               </p>
             </div>
           </li>

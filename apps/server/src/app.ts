@@ -76,6 +76,7 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
       eventFeed: room.game.eventFeed,
       cumulativeScores: room.game.cumulativeScores,
       swapUsedThisTurn: room.game.swapUsedThisTurn,
+      sprintFormations: room.game.sprintFormations,
     };
     return { code: room.code, game, updatedAt: room.updatedAt };
   }
@@ -120,6 +121,7 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
       eventFeed: [],
       cumulativeScores: { prima: 0, neva: 0, raketa: 0, luch: 0, voshod: 0 },
       swapUsedThisTurn: false,
+      sprintFormations: [],
     },
   };
 }

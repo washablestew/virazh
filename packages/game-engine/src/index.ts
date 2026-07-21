@@ -3,6 +3,7 @@ import type {
   CircuitCommand,
   DomainEvent,
   EventCard,
+  FormationEffect,
   GameCommand,
   GameMode,
   GamePhase,
@@ -14,6 +15,7 @@ import type {
   RiderRole,
   RiderRuntime,
   SelectRosterCommand,
+  SprintFormation,
   Tactic,
   Team,
 } from "@virazh/protocol";
@@ -72,6 +74,7 @@ export interface EngineGameState {
   pendingMessages: string[];
   eventFeed: string[];
   swapUsedThisTurn: boolean;
+  sprintFormations: SprintFormation[];
 }
 export interface GameParticipant {
   id: string;
@@ -201,6 +204,7 @@ export function createGame(
     pendingMessages: [],
     eventFeed: [],
     swapUsedThisTurn: false,
+    sprintFormations: [],
   };
 }
 
@@ -298,6 +302,8 @@ function movementMessages(
   before: Card[],
   after: Card[],
   speeds: Record<string, number>,
+  sprintLinks = new Set<string>(),
+  sprintTrio = new Set<string>(),
 ): { movements: Movement[]; messages: string[] } {
   const movements: Movement[] = [];
   const messages: string[] = [];
@@ -305,8 +311,22 @@ function movementMessages(
     const from = before.findIndex((item) => item.id === card.id);
     const to = after.findIndex((item) => item.id === card.id);
     if (from >= 0 && to >= 0 && from !== to) {
-      movements.push({ cardId: card.id, from, to, reason: "overtake" });
-      if (to < from)
+      const ownPassed = before
+        .slice(Math.max(0, to), from)
+        .filter((passed) => passed.team === card.team).length;
+      const reason: Movement["reason"] = sprintLinks.has(card.id)
+        ? "sprint-link"
+        : sprintTrio.has(card.id)
+          ? "sprint-trio"
+          : ownPassed > 0
+            ? "friendly-overtake"
+            : "overtake";
+      movements.push({ cardId: card.id, from, to, reason });
+      if (to < from && reason === "friendly-overtake")
+        messages.push(
+          `${ROLE_NAMES[card.role]} ${TEAM_NAMES[card.team]} прошёл ${ownPassed} своих гонщиков: ${from + 1} → ${to + 1}`,
+        );
+      else if (to < from && reason !== "sprint-link")
         messages.push(
           `${ROLE_NAMES[card.role]} ${TEAM_NAMES[card.team]}: ${from + 1} → ${to + 1}, скорость ${speeds[card.id] ?? 1}`,
         );
@@ -315,7 +335,127 @@ function movementMessages(
   return { movements, messages };
 }
 
-export function resolveRaceTick(state: EngineGameState): {
+function splitGroups(peloton: Card[], gaps: Set<string>): Card[][] {
+  const groups: Card[][] = [[]];
+  for (const card of peloton) {
+    (groups.at(-1) as Card[]).push(card);
+    if (gaps.has(card.id)) groups.push([]);
+  }
+  return groups.filter((group) => group.length > 0);
+}
+
+function flattenGroups(groups: Card[][]): { peloton: Card[]; gaps: Set<string> } {
+  const peloton = groups.flat();
+  const gaps = new Set<string>();
+  for (const group of groups.slice(0, -1)) {
+    const tail = group.at(-1);
+    if (tail) gaps.add(tail.id);
+  }
+  return { peloton, gaps };
+}
+
+function sortGroup(
+  input: Card[],
+  speeds: Record<string, number>,
+  allowFriendly: boolean,
+  protectedPairs = new Set<string>(),
+): Card[] {
+  const group = [...input];
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let index = 1; index < group.length; index++) {
+      const front = group[index - 1];
+      const back = group[index];
+      if (!front || !back) continue;
+      if (!allowFriendly && front.team === back.team) continue;
+      if (protectedPairs.has(`${front.id}:${back.id}`)) continue;
+      if ((speeds[back.id] ?? 1) > (speeds[front.id] ?? 1)) {
+        group[index - 1] = back;
+        group[index] = front;
+        changed = true;
+      }
+    }
+  }
+  return group;
+}
+
+function formationId(type: "pair" | "trio", cards: Card[]): string {
+  return `${type}:${cards
+    .map((card) => card.id)
+    .sort()
+    .join(":")}`;
+}
+
+function freshSprinter(state: EngineGameState, card: Card): boolean {
+  return card.role === "sprinter" && runtimeFor(state, card).staminaUsed < 6;
+}
+
+function detectSprintFormations(
+  state: EngineGameState,
+  peloton: Card[],
+  spentIds = new Set(
+    state.sprintFormations
+      .filter((formation) => formation.status === "spent")
+      .map((formation) => formation.id),
+  ),
+): SprintFormation[] {
+  if (state.mode !== "circuit") return [];
+  const formations: SprintFormation[] = [];
+  const claimed = new Set<number>();
+  for (let index = 0; index <= peloton.length - 3; index++) {
+    const cards = peloton.slice(index, index + 3);
+    const first = cards[0];
+    if (
+      !first ||
+      cards.some((card) => card.role !== "sprinter" || card.team !== first.team) ||
+      (index > 0 &&
+        peloton[index - 1]?.role === "sprinter" &&
+        peloton[index - 1]?.team === first.team)
+    )
+      continue;
+    const id = formationId("trio", cards);
+    if (spentIds.has(id) || cards.every((card) => freshSprinter(state, card))) {
+      formations.push({
+        id,
+        type: "trio",
+        team: first.team,
+        cardIds: cards.map((card) => card.id),
+        status: spentIds.has(id) ? "spent" : "ready",
+      });
+      cards.forEach((_, offset) => {
+        claimed.add(index + offset);
+      });
+    }
+  }
+  for (let index = 0; index < peloton.length - 1; index++) {
+    if (claimed.has(index) || claimed.has(index + 1)) continue;
+    const cards = peloton.slice(index, index + 2);
+    const first = cards[0];
+    if (
+      first &&
+      cards.length === 2 &&
+      cards.every((card) => card.team === first.team && freshSprinter(state, card))
+    )
+      formations.push({
+        id: formationId("pair", cards),
+        type: "pair",
+        team: first.team,
+        cardIds: cards.map((card) => card.id),
+        status: "ready",
+      });
+  }
+  return formations;
+}
+
+function nearestOpponentAhead(peloton: Card[], frontIndex: number, team: Team): number {
+  for (let index = frontIndex - 1; index >= 0; index--) {
+    if (peloton[index]?.team !== team) return index;
+  }
+  return -1;
+}
+
+function resolveMarathonRaceTick(state: EngineGameState): {
   state: EngineGameState;
   event: DomainEvent;
 } {
@@ -348,15 +488,187 @@ export function resolveRaceTick(state: EngineGameState): {
   }
   const movement = movementMessages(before, peloton, speeds);
   const riderRuntime = { ...state.riderRuntime };
-  const gapSet = gaps;
   for (let index = 0; index < peloton.length; index++) {
     const card = peloton[index] as Card;
     const previous = runtimeFor(state, card);
-    const sheltered = isSheltered(peloton, gapSet, index);
+    const sheltered = isSheltered(peloton, gaps, index);
     const staminaUsed =
       card.role === "marathoner" || (card.role === "sprinter" && sheltered)
         ? previous.staminaUsed
         : previous.staminaUsed + 1;
+    riderRuntime[card.id] = {
+      ...previous,
+      staminaUsed,
+      speed: baseSpeed(card.role, staminaUsed, state.mode) + previous.gelBonus,
+      sheltered,
+    };
+  }
+  const allMessages = [...messages, ...movement.messages].slice(-12);
+  const tick = state.tick + 1;
+  return {
+    state: {
+      ...state,
+      peloton,
+      gapsAfter: [...gaps],
+      riderRuntime,
+      sprintFormations: [],
+      tick,
+      pendingMovements: [],
+      pendingMessages: [],
+      eventFeed: [...state.eventFeed, ...allMessages].slice(-50),
+    },
+    event: {
+      type: "tick.resolved",
+      tick,
+      movements: [...state.pendingMovements, ...movement.movements],
+      messages: allMessages,
+      effectiveSpeeds: speeds,
+      formations: [],
+    },
+  };
+}
+
+export function resolveRaceTick(state: EngineGameState): {
+  state: EngineGameState;
+  event: DomainEvent;
+} {
+  if (state.mode === "marathon") return resolveMarathonRaceTick(state);
+  const before = [...state.peloton];
+  const speeds = effectiveSpeeds(state);
+  const startingGaps = new Set(state.gapsAfter);
+  const shelteredAtStart = new Set(
+    state.peloton
+      .filter((_, index) => isSheltered(state.peloton, startingGaps, index))
+      .map((card) => card.id),
+  );
+  const messages = [...state.pendingMessages];
+  let groups = splitGroups(state.peloton, startingGaps).map((group) =>
+    sortGroup(group, speeds, true),
+  );
+  let flattened = flattenGroups(groups);
+  let peloton = flattened.peloton;
+  let gaps = flattened.gaps;
+  const formations = detectSprintFormations(state, peloton);
+  const formationEffects: FormationEffect[] = [];
+  const extraStamina = new Map<string, number>();
+  const sprintLinks = new Set<string>();
+  const sprintTrio = new Set<string>();
+  const protectedPairs = new Set<string>();
+  const activatedTrioIds = new Set<string>();
+
+  for (const formation of formations) {
+    if (formation.status === "spent") continue;
+    const frontIndex = peloton.findIndex((card) => card.id === formation.cardIds[0]);
+    const targetIndex = nearestOpponentAhead(peloton, frontIndex, formation.team);
+    if (frontIndex < 0 || targetIndex < 0) continue;
+    const cards = formation.cardIds
+      .map((id) => peloton.find((card) => card.id === id))
+      .filter((card): card is Card => Boolean(card));
+    if (
+      cards.length !== formation.cardIds.length ||
+      cards.some((card) => !freshSprinter(state, card))
+    )
+      continue;
+    if (formation.type === "trio") {
+      for (const card of cards) {
+        speeds[card.id] = (speeds[card.id] ?? 1) + 1;
+        extraStamina.set(card.id, 1);
+        sprintTrio.add(card.id);
+      }
+      activatedTrioIds.add(formation.id);
+      formationEffects.push({
+        type: "trio",
+        team: formation.team,
+        cardIds: formation.cardIds,
+        staminaCost: 1,
+      });
+      messages.push(
+        `Спринтерский поезд ${TEAM_NAMES[formation.team]}: скорость до ${Math.max(...cards.map((card) => speeds[card.id] ?? 1))}, выносливость −1`,
+      );
+      continue;
+    }
+    const front = cards[0] as Card;
+    const rear = cards[1] as Card;
+    const target = peloton[targetIndex] as Card;
+    for (const gapId of [...gaps]) {
+      const gapIndex = peloton.findIndex((card) => card.id === gapId);
+      if (gapIndex >= targetIndex && gapIndex < frontIndex) gaps.delete(gapId);
+    }
+    peloton.splice(frontIndex, 1);
+    peloton.splice(targetIndex, 0, front);
+    extraStamina.set(front.id, 1);
+    extraStamina.set(rear.id, 1);
+    sprintLinks.add(front.id);
+    protectedPairs.add(`${front.id}:${target.id}`);
+    formationEffects.push({
+      type: "pair",
+      team: formation.team,
+      cardIds: formation.cardIds,
+      staminaCost: 1,
+      targetCardId: target.id,
+    });
+    messages.push(
+      `Связка ${TEAM_NAMES[formation.team]} перепрыгнула ближайшего соперника — ${ROLE_NAMES[target.role]} ${TEAM_NAMES[target.team]}`,
+    );
+  }
+
+  groups = splitGroups(peloton, gaps).map((group) =>
+    sortGroup(group, speeds, true, protectedPairs),
+  );
+  let merged = true;
+  while (merged) {
+    merged = false;
+    for (let index = 0; index < groups.length - 1; index++) {
+      const front = groups[index]?.at(-1);
+      const back = groups[index + 1]?.[0];
+      if (!front || !back) continue;
+      if ((speeds[back.id] ?? 1) > (speeds[front.id] ?? 1)) {
+        messages.push(`${TEAM_NAMES[back.team]} закрывает разрыв`);
+        groups.splice(
+          index,
+          2,
+          sortGroup(
+            [...(groups[index] as Card[]), ...(groups[index + 1] as Card[])],
+            speeds,
+            true,
+            protectedPairs,
+          ),
+        );
+        merged = true;
+        break;
+      }
+    }
+  }
+  for (let index = 0; index < groups.length - 1; index++) {
+    const front = groups[index]?.at(-1);
+    const back = groups[index + 1]?.[0];
+    if (!front || !back) continue;
+    const backSpeed = speeds[back.id] ?? 1;
+    const frontSpeed = speeds[front.id] ?? 1;
+    messages.push(
+      `Разрыв не закрыт: скорость ${backSpeed} ${backSpeed === frontSpeed ? "=" : "<"} ${frontSpeed}`,
+    );
+  }
+  flattened = flattenGroups(groups);
+  peloton = flattened.peloton;
+  gaps = flattened.gaps;
+  const movement = movementMessages(before, peloton, speeds, sprintLinks, sprintTrio);
+  const riderRuntime = { ...state.riderRuntime };
+  for (let index = 0; index < peloton.length; index++) {
+    const card = peloton[index] as Card;
+    const previous = runtimeFor(state, card);
+    const sheltered = isSheltered(peloton, gaps, index);
+    const normalCost =
+      card.role === "marathoner" || (card.role === "sprinter" && shelteredAtStart.has(card.id))
+        ? 0
+        : 1;
+    const rawStamina = previous.staminaUsed + normalCost + (extraStamina.get(card.id) ?? 0);
+    const staminaUsed =
+      card.role === "sprinter"
+        ? Math.min(6, rawStamina)
+        : card.role === "allRounder"
+          ? Math.min(5, rawStamina)
+          : 0;
     riderRuntime[card.id] = {
       ...previous,
       staminaUsed,
@@ -370,7 +682,15 @@ export function resolveRaceTick(state: EngineGameState): {
         `${ROLE_NAMES[card.role]} ${TEAM_NAMES[card.team]}: скорость снижена до ${riderRuntime[card.id]?.speed ?? 1}`,
       );
   }
-  const displayState = { ...state, peloton, gapsAfter: [...gaps], riderRuntime };
+  const spentIds = new Set([
+    ...formations
+      .filter((formation) => formation.status === "spent")
+      .map((formation) => formation.id),
+    ...activatedTrioIds,
+  ]);
+  const formationState = { ...state, peloton, gapsAfter: [...gaps], riderRuntime };
+  const sprintFormations = detectSprintFormations(formationState, peloton, spentIds);
+  const displayState = { ...formationState, sprintFormations };
   const displaySpeeds = effectiveSpeeds(displayState);
   for (const card of peloton) {
     const runtime = riderRuntime[card.id];
@@ -385,12 +705,20 @@ export function resolveRaceTick(state: EngineGameState): {
       peloton,
       gapsAfter: [...gaps],
       riderRuntime,
+      sprintFormations,
       tick,
       pendingMovements: [],
       pendingMessages: [],
       eventFeed: [...state.eventFeed, ...allMessages].slice(-50),
     },
-    event: { type: "tick.resolved", tick, movements: allMovements, messages: allMessages },
+    event: {
+      type: "tick.resolved",
+      tick,
+      movements: allMovements,
+      messages: allMessages,
+      effectiveSpeeds: speeds,
+      formations: formationEffects,
+    },
   };
 }
 
@@ -586,6 +914,7 @@ function applyCircuitCommand(
       acceptedActionIds: [...state.acceptedActionIds.slice(-99), command.actionId],
       eventFeed: [...state.eventFeed, message].slice(-50),
     };
+    next.sprintFormations = detectSprintFormations(next, peloton);
     return {
       state: next,
       events: [{ type: "swap.resolved", movements, messages: [message] }],
@@ -888,6 +1217,7 @@ export function continueCircuit(
     pendingMessages: [],
     eventFeed: ["Начался второй круг"],
     swapUsedThisTurn: false,
+    sprintFormations: [],
     acceptedActionIds: [...state.acceptedActionIds.slice(-99), actionId],
   };
   return {

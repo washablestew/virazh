@@ -11,7 +11,7 @@ export const gamePhases = [
   "roundResult",
   "finished",
 ] as const;
-export const CURRENT_RULES_VERSION = 5;
+export const CURRENT_RULES_VERSION = 6;
 
 export const teamSchema = z.enum(teamIds);
 export const riderRoleSchema = z.enum(riderRoles);
@@ -153,9 +153,35 @@ export const movementSchema = z.object({
   cardId: z.string(),
   from: z.number().int(),
   to: z.number().int(),
-  reason: z.enum(["overtake", "swap", "gap-closed", "breakdown", "fatigue", "injury"]),
+  reason: z.enum([
+    "overtake",
+    "friendly-overtake",
+    "sprint-link",
+    "sprint-trio",
+    "swap",
+    "gap-closed",
+    "breakdown",
+    "fatigue",
+    "injury",
+  ]),
 });
 export type Movement = z.infer<typeof movementSchema>;
+export const sprintFormationSchema = z.object({
+  id: z.string().min(1),
+  type: z.enum(["pair", "trio"]),
+  team: teamSchema,
+  cardIds: z.array(z.string().min(1)).min(2).max(3),
+  status: z.enum(["ready", "spent"]),
+});
+export type SprintFormation = z.infer<typeof sprintFormationSchema>;
+export const formationEffectSchema = z.object({
+  type: z.enum(["pair", "trio"]),
+  team: teamSchema,
+  cardIds: z.array(z.string().min(1)).min(2).max(3),
+  staminaCost: z.number().int().positive(),
+  targetCardId: z.string().min(1).optional(),
+});
+export type FormationEffect = z.infer<typeof formationEffectSchema>;
 
 export const gameResultSchema = z.object({
   podium: z.array(cardSchema).length(3),
@@ -198,6 +224,7 @@ export const gameViewSchema = z.object({
   eventFeed: z.array(z.string()),
   cumulativeScores: z.record(teamSchema, z.number().int().nonnegative()),
   swapUsedThisTurn: z.boolean(),
+  sprintFormations: z.array(sprintFormationSchema),
 });
 export type GameView = z.infer<typeof gameViewSchema>;
 export const roomSnapshotSchema = z.object({
@@ -211,7 +238,14 @@ export type DomainEvent =
   | { type: "card.played"; playerId: string; card: Card; placement: Placement }
   | { type: "event.played"; playerId: string; card: EventCard; targetCardId: string }
   | { type: "swap.resolved"; movements: Movement[]; messages: string[] }
-  | { type: "tick.resolved"; tick: number; movements: Movement[]; messages: string[] }
+  | {
+      type: "tick.resolved";
+      tick: number;
+      movements: Movement[];
+      messages: string[];
+      effectiveSpeeds: Record<string, number>;
+      formations: FormationEffect[];
+    }
   | { type: "round.finished"; round: number; result: GameResult }
   | { type: "game.finished"; result: GameResult }
   | { type: "turn.changed"; playerId: string };

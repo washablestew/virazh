@@ -1369,7 +1369,7 @@ button:disabled {
   line-height: 1.1;
 }
 
-/* Circuit v5: cards and action slots are separate flex items, never layers. */
+/* Circuit v6: cards and action slots are separate flex items, never layers. */
 .circuit-race .peloton-scroll {
   overflow-x: auto;
   overflow-y: hidden;
@@ -1396,6 +1396,33 @@ button:disabled {
   height: 174px;
   display: grid;
   place-items: center;
+}
+.formation-marker {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 2;
+  width: 22px;
+  max-height: 164px;
+  padding: 5px 3px;
+  transform: translate(-50%, -50%);
+  border: 1px solid var(--orange);
+  background: var(--ink);
+  color: white;
+  font-family: var(--display);
+  font-size: 10px;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-align: center;
+  writing-mode: vertical-rl;
+  pointer-events: none;
+}
+.formation-marker.spent {
+  border-color: rgba(255, 255, 255, 0.45);
+  color: rgba(255, 255, 255, 0.62);
+}
+.formation-marker.trio {
+  color: #ffd36a;
 }
 .circuit-race .peloton-card {
   position: static;
@@ -1457,6 +1484,25 @@ button:disabled {
   outline: 3px solid var(--orange);
   outline-offset: 3px;
   cursor: crosshair;
+}
+.circuit-race .formation-active .race-card {
+  animation: formation-flash 900ms ease-out;
+  outline: 3px solid #ffd36a;
+  outline-offset: 2px;
+}
+@keyframes formation-flash {
+  0%,
+  45% {
+    filter: brightness(1.25);
+  }
+  100% {
+    filter: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .circuit-race .formation-active .race-card {
+    animation: none;
+  }
 }
 .circuit-race .event-feed {
   width: 100%;

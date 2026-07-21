@@ -31,7 +31,7 @@ function must<T>(value: T | undefined): T {
   return value;
 }
 
-describe("rules v5", () => {
+describe("rules v6", () => {
   it("creates circuit and marathon in their correct phases", () => {
     const circuit = createGame(participants, "circuit", fixed);
     const marathon = createGame(participants, "marathon", fixed);
@@ -74,6 +74,194 @@ describe("rules v5", () => {
     const resolved = resolveRaceTick(state).state;
     expect(resolved.peloton.map((card) => card.id)).toEqual([leader.id, challenger.id]);
     expect(resolved.riderRuntime[leader.id]?.speed).toBe(2);
+  });
+
+  it("resolves the screenshot lock by moving both teams' faster riders while preserving equal order", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const prima = createTeamDeck("prima");
+    const neva = createTeamDeck("neva");
+    const redUniversal = must(
+      prima.find((card) => card.role === "allRounder" && card.number === 1),
+    );
+    const secondRedUniversal = must(
+      prima.find((card) => card.role === "allRounder" && card.number === 2),
+    );
+    const redMarathoner = must(prima.find((card) => card.role === "marathoner"));
+    const shelteredRedSprinter = must(
+      prima.find((card) => card.role === "sprinter" && card.number === 1),
+    );
+    const redSprinter = must(prima.find((card) => card.role === "sprinter" && card.number === 2));
+    const blueSprinter = must(neva.find((card) => card.role === "sprinter"));
+    const blueMarathoner = must(neva.find((card) => card.role === "marathoner"));
+    const blueUniversal = must(neva.find((card) => card.role === "allRounder"));
+    state.peloton = [
+      redUniversal,
+      redMarathoner,
+      shelteredRedSprinter,
+      secondRedUniversal,
+      redSprinter,
+      blueSprinter,
+      blueMarathoner,
+      blueUniversal,
+    ];
+    state.gapsAfter = [redSprinter.id];
+    state.riderRuntime = {
+      [redUniversal.id]: { staminaUsed: 5, gelBonus: 0, speed: 1, sheltered: false },
+      [redMarathoner.id]: { staminaUsed: 0, gelBonus: 0, speed: 1, sheltered: false },
+      [shelteredRedSprinter.id]: {
+        staminaUsed: 4,
+        gelBonus: 0,
+        speed: 1,
+        sheltered: true,
+      },
+      [secondRedUniversal.id]: { staminaUsed: 5, gelBonus: 0, speed: 1, sheltered: false },
+      [redSprinter.id]: { staminaUsed: 6, gelBonus: 1, speed: 2, sheltered: false },
+      [blueSprinter.id]: { staminaUsed: 6, gelBonus: 0, speed: 1, sheltered: false },
+      [blueMarathoner.id]: { staminaUsed: 0, gelBonus: 0, speed: 1, sheltered: false },
+      [blueUniversal.id]: { staminaUsed: 3, gelBonus: 0, speed: 2, sheltered: false },
+    };
+    const resolved = resolveRaceTick(state);
+    expect(resolved.state.gapsAfter).toEqual([]);
+    expect(resolved.state.peloton.slice(0, 2).map((card) => card.id)).toEqual([
+      redSprinter.id,
+      blueUniversal.id,
+    ]);
+    expect(resolved.event.type === "tick.resolved" && resolved.event.effectiveSpeeds).toMatchObject(
+      {
+        [redSprinter.id]: 2,
+        [blueUniversal.id]: 2,
+      },
+    );
+  });
+
+  it("lets a fresh sprint pair jump the nearest opponent across own riders and a gap", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const opponent = must(createTeamDeck("prima").find((card) => card.role === "sprinter"));
+    const ownDeck = createTeamDeck("neva");
+    const first = must(ownDeck.find((card) => card.role === "sprinter" && card.number === 1));
+    const second = must(ownDeck.find((card) => card.role === "sprinter" && card.number === 2));
+    const ownUniversal = must(ownDeck.find((card) => card.role === "allRounder"));
+    state.peloton = [opponent, ownUniversal, first, second];
+    state.gapsAfter = [opponent.id];
+    state.riderRuntime[opponent.id] = {
+      staminaUsed: 0,
+      gelBonus: 1,
+      speed: 4,
+      sheltered: false,
+    };
+    const resolved = resolveRaceTick(state);
+    expect(resolved.state.peloton[0]?.id).toBe(first.id);
+    expect(resolved.state.gapsAfter).toEqual([]);
+    expect(resolved.state.riderRuntime[first.id]?.staminaUsed).toBe(2);
+    expect(resolved.state.riderRuntime[second.id]?.staminaUsed).toBe(2);
+    expect(
+      resolved.event.type === "tick.resolved" &&
+        resolved.event.formations.some((formation) => formation.type === "pair"),
+    ).toBe(true);
+  });
+
+  it("does not launch a sprint pair with an exhausted rider", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const opponent = must(createTeamDeck("prima").find((card) => card.role === "sprinter"));
+    const own = createTeamDeck("neva")
+      .filter((card) => card.role === "sprinter")
+      .slice(0, 2);
+    const first = must(own[0]);
+    const second = must(own[1]);
+    state.peloton = [opponent, first, second];
+    state.riderRuntime = {
+      [opponent.id]: { staminaUsed: 0, gelBonus: 1, speed: 4, sheltered: false },
+      [first.id]: { staminaUsed: 6, gelBonus: 0, speed: 1, sheltered: false },
+      [second.id]: { staminaUsed: 0, gelBonus: 0, speed: 3, sheltered: false },
+    };
+    const resolved = resolveRaceTick(state);
+    expect(resolved.event.type === "tick.resolved" && resolved.event.formations).toEqual([]);
+    expect(resolved.state.peloton[0]?.id).toBe(opponent.id);
+  });
+
+  it("keeps a fresh sprint pair ready without extra cost when no opponent is ahead", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const pair = createTeamDeck("neva")
+      .filter((card) => card.role === "sprinter")
+      .slice(0, 2);
+    state.peloton = [...pair];
+    const resolved = resolveRaceTick(state);
+    expect(resolved.state.sprintFormations[0]).toMatchObject({ type: "pair", status: "ready" });
+    expect(pair.every((card) => resolved.state.riderRuntime[card.id]?.staminaUsed === 1)).toBe(
+      true,
+    );
+    expect(resolved.event.type === "tick.resolved" && resolved.event.formations).toEqual([]);
+  });
+
+  it("gives a fresh sprint trio speed four once until it breaks", () => {
+    let state = createGame(participants, "circuit", fixed);
+    const opponent = must(createTeamDeck("prima").find((card) => card.role === "sprinter"));
+    const trio = createTeamDeck("neva").filter((card) => card.role === "sprinter");
+    state.peloton = [opponent, ...trio];
+    state.riderRuntime[opponent.id] = {
+      staminaUsed: 0,
+      gelBonus: 1,
+      speed: 4,
+      sheltered: false,
+    };
+    let resolved = resolveRaceTick(state);
+    state = resolved.state;
+    expect(state.peloton.slice(0, 3).map((card) => card.id)).toEqual(trio.map((card) => card.id));
+    expect(state.sprintFormations[0]).toMatchObject({ type: "trio", status: "spent" });
+    expect(trio.every((card) => state.riderRuntime[card.id]?.staminaUsed === 2)).toBe(true);
+    expect(resolved.event.type).toBe("tick.resolved");
+    if (resolved.event.type !== "tick.resolved") throw new Error("Expected resolved tick");
+    const tickSpeeds = resolved.event.effectiveSpeeds;
+    expect(trio.every((card) => tickSpeeds[card.id] === 4)).toBe(true);
+    resolved = resolveRaceTick(state);
+    expect(resolved.event.type === "tick.resolved" && resolved.event.formations).toEqual([]);
+  });
+
+  it("keeps a trio ready without extra cost when no opponent is ahead", () => {
+    const state = createGame(participants, "circuit", fixed);
+    const trio = createTeamDeck("neva").filter((card) => card.role === "sprinter");
+    state.peloton = [...trio];
+    const resolved = resolveRaceTick(state);
+    expect(resolved.state.sprintFormations[0]).toMatchObject({ type: "trio", status: "ready" });
+    expect(trio.every((card) => resolved.state.riderRuntime[card.id]?.staminaUsed === 1)).toBe(
+      true,
+    );
+    expect(resolved.event.type === "tick.resolved" && resolved.event.formations).toEqual([]);
+  });
+
+  it("unlocks a spent trio after it breaks and forms again", () => {
+    let state = createGame(participants, "circuit", fixed);
+    const opponent = must(createTeamDeck("prima").find((card) => card.role === "sprinter"));
+    const trio = createTeamDeck("neva").filter((card) => card.role === "sprinter");
+    state.peloton = [opponent, ...trio];
+    state.riderRuntime[opponent.id] = {
+      staminaUsed: 0,
+      gelBonus: 1,
+      speed: 4,
+      sheltered: false,
+    };
+    state = resolveRaceTick(state).state;
+    expect(state.sprintFormations[0]?.status).toBe("spent");
+
+    const universal = must(createTeamDeck("neva").find((card) => card.role === "allRounder"));
+    state.peloton = [...trio, universal, opponent];
+    state.turnPlayerId = participants[1]?.id ?? "";
+    state = applyGameAction(state, state.turnPlayerId, {
+      kind: "circuit.swap",
+      actionId: "00000000-0000-4000-8000-000000000099",
+      expectedRevision: state.revision,
+      frontCardId: trio[2]?.id ?? "",
+      backCardId: universal.id,
+    }).state;
+    expect(state.sprintFormations.some((formation) => formation.type === "trio")).toBe(false);
+
+    state.peloton = [opponent, ...trio, universal];
+    state.gapsAfter = [];
+    const reactivated = resolveRaceTick(state);
+    expect(
+      reactivated.event.type === "tick.resolved" &&
+        reactivated.event.formations.some((formation) => formation.type === "trio"),
+    ).toBe(true);
   });
 
   it("moves a faster enemy rider immediately and applies headwind to the new leader", () => {
