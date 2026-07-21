@@ -11,7 +11,7 @@ export const gamePhases = [
   "roundResult",
   "finished",
 ] as const;
-export const CURRENT_RULES_VERSION = 4;
+export const CURRENT_RULES_VERSION = 5;
 
 export const teamSchema = z.enum(teamIds);
 export const riderRoleSchema = z.enum(riderRoles);
@@ -107,6 +107,30 @@ export const gameActionCommandSchema = z.object({
   tactic: tacticSchema.optional(),
 });
 export type GameActionCommand = z.infer<typeof gameActionCommandSchema>;
+const commandMetaSchema = z.object({
+  actionId: z.string().uuid(),
+  expectedRevision: z.number().int().nonnegative(),
+});
+export const circuitCommandSchema = z.discriminatedUnion("kind", [
+  commandMetaSchema.extend({
+    kind: z.literal("circuit.swap"),
+    frontCardId: z.string().min(1),
+    backCardId: z.string().min(1),
+  }),
+  commandMetaSchema.extend({
+    kind: z.literal("circuit.play-rider"),
+    cardId: z.string().min(1),
+    position: placementSchema,
+  }),
+  commandMetaSchema.extend({
+    kind: z.literal("circuit.play-event"),
+    cardId: z.string().min(1),
+    targetCardId: z.string().min(1),
+  }),
+]);
+export type CircuitCommand = z.infer<typeof circuitCommandSchema>;
+export const gameCommandSchema = z.union([circuitCommandSchema, gameActionCommandSchema]);
+export type GameCommand = z.infer<typeof gameCommandSchema>;
 export const selectRosterCommandSchema = z.object({
   actionId: z.string().uuid(),
   expectedRevision: z.number().int().nonnegative(),
@@ -148,7 +172,7 @@ export const gameResultSchema = z.object({
 });
 export type GameResult = z.infer<typeof gameResultSchema>;
 export const privatePlayerStateSchema = playerSchema.extend({
-  hand: z.array(cardSchema),
+  hand: z.array(handCardSchema),
   eventHand: z.array(eventCardSchema),
   rosterOptions: z.array(cardSchema),
 });
@@ -173,6 +197,7 @@ export const gameViewSchema = z.object({
   discardCount: z.number().int().nonnegative(),
   eventFeed: z.array(z.string()),
   cumulativeScores: z.record(teamSchema, z.number().int().nonnegative()),
+  swapUsedThisTurn: z.boolean(),
 });
 export type GameView = z.infer<typeof gameViewSchema>;
 export const roomSnapshotSchema = z.object({
@@ -185,6 +210,7 @@ export type RoomSnapshot = z.infer<typeof roomSnapshotSchema>;
 export type DomainEvent =
   | { type: "card.played"; playerId: string; card: Card; placement: Placement }
   | { type: "event.played"; playerId: string; card: EventCard; targetCardId: string }
+  | { type: "swap.resolved"; movements: Movement[]; messages: string[] }
   | { type: "tick.resolved"; tick: number; movements: Movement[]; messages: string[] }
   | { type: "round.finished"; round: number; result: GameResult }
   | { type: "game.finished"; result: GameResult }
@@ -197,7 +223,7 @@ export interface ClientToServerEvents {
   "lobby:set-ready": (payload: { ready: boolean }) => void;
   "game:start": () => void;
   "game:select-roster": (payload: SelectRosterCommand) => void;
-  "game:action": (payload: GameActionCommand) => void;
+  "game:action": (payload: GameCommand) => void;
   "game:continue": (payload: { actionId: string; expectedRevision: number }) => void;
 }
 export interface ServerToClientEvents {

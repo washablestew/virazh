@@ -1,11 +1,14 @@
 import { getLegalPlacements } from "@virazh/game-engine";
 import {
   type Card,
+  type CircuitCommand,
   type DomainEvent,
   EVENT_NAMES,
   type EventCard,
   type GameActionCommand,
   type GameMode,
+  type HandCard,
+  isEventCard,
   MODE_NAMES,
   type Placement,
   ROLE_NAMES,
@@ -507,10 +510,320 @@ function useFlip(revision: number, disabled: boolean) {
 function Race({ snapshot }: { snapshot: RoomSnapshot }) {
   const { game } = snapshot;
   if (game.phase === "rosterSelection") return <RosterSelection snapshot={snapshot} />;
-  return <RaceBoard snapshot={snapshot} />;
+  return game.mode === "circuit" ? (
+    <CircuitRaceBoard snapshot={snapshot} />
+  ) : (
+    <MarathonRaceBoard snapshot={snapshot} />
+  );
 }
 
-function RaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
+const RIDER_HELP = {
+  sprinter: {
+    stats: "Скорость 3 · две ступени выносливости по 3 такта",
+    text: "Ставится рядом со своим гонщиком. За своим марафонцем идёт на колесе: копирует его скорость и не тратит выносливость.",
+  },
+  allRounder: {
+    stats: "Скорость 2 · выносливость 5/5",
+    text: "Ставится непосредственно за своим гонщиком. Если это первый гонщик команды — только в хвост.",
+  },
+  marathoner: {
+    stats: "Скорость 1 · выносливость не расходуется",
+    text: "Ставится непосредственно за своим гонщиком. Если это первый гонщик команды — только в хвост.",
+  },
+} as const;
+const EVENT_HELP = {
+  injury: "Убрать выбранного гонщика соперника с трассы.",
+  breakdown: "Отправить выбранного гонщика соперника в хвост пелотона.",
+  fatigue: "Сместить выбранного гонщика соперника назад на две позиции.",
+  gel: "Дать своему гонщику +1 к скорости до конца текущего круга.",
+} as const;
+
+function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
+  const { game } = snapshot;
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [swapMode, setSwapMode] = useState(false);
+  const [swapFirst, setSwapFirst] = useState<string | null>(null);
+  const [swapSecond, setSwapSecond] = useState<string | null>(null);
+  const [pending, setPending] = useState<CircuitCommand | null>(null);
+  const [slow, setSlow] = useState(false);
+  const [feedOpen, setFeedOpen] = useState(false);
+  const yourTurn = game.turnPlayerId === game.you.id;
+  const current = game.players.find((player) => player.id === game.turnPlayerId);
+  const selected = game.you.hand.find((card) => card.id === selectedId);
+  const selectedRider = selected && !isEventCard(selected) ? selected : undefined;
+  const selectedEvent = selected && isEventCard(selected) ? selected : undefined;
+  const flip = useFlip(game.revision, game.revision === 0);
+  const blocked = Boolean(pending) || flip.animating;
+  const legalByIndex = useMemo(
+    () =>
+      !selectedRider || !yourTurn || blocked
+        ? new Map<number, Placement>()
+        : new Map(
+            getLegalPlacements(game.peloton, selectedRider.team, selectedRider.role).map(
+              (placement) => [placementToIndex(game.peloton, placement), placement],
+            ),
+          ),
+    [game.peloton, selectedRider, yourTurn, blocked],
+  );
+  const firstIndex = game.peloton.findIndex((card) => card.id === swapFirst);
+  const secondIndex = game.peloton.findIndex((card) => card.id === swapSecond);
+  const swapGap = firstIndex >= 0 && secondIndex >= 0 ? Math.max(firstIndex, secondIndex) : -1;
+
+  const send = useCallback((command: CircuitCommand) => {
+    setPending(command);
+    socket.emit("game:action", command);
+  }, []);
+  useEffect(() => {
+    if (!pending || game.revision <= pending.expectedRevision) return;
+    setPending(null);
+    setSelectedId(null);
+    setSwapMode(false);
+    setSwapFirst(null);
+    setSwapSecond(null);
+  }, [game.revision, pending]);
+  useEffect(() => {
+    if (!pending) {
+      setSlow(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlow(true), 2000);
+    const resend = () => socket.emit("game:action", pending);
+    const rejected = ({ actionId }: { actionId?: string }) => {
+      if (actionId === pending.actionId) setPending(null);
+    };
+    socket.on("connect", resend);
+    socket.on("command:rejected", rejected);
+    return () => {
+      window.clearTimeout(timer);
+      socket.off("connect", resend);
+      socket.off("command:rejected", rejected);
+    };
+  }, [pending]);
+
+  const playRider = (position: Placement) => {
+    if (!selectedRider || blocked) return;
+    send({
+      kind: "circuit.play-rider",
+      actionId: crypto.randomUUID(),
+      expectedRevision: game.revision,
+      cardId: selectedRider.id,
+      position,
+    });
+  };
+  const playEvent = (target: Card) => {
+    if (!selectedEvent || blocked) return;
+    const valid =
+      selectedEvent.event === "gel" ? target.team === game.you.team : target.team !== game.you.team;
+    if (!valid) return;
+    send({
+      kind: "circuit.play-event",
+      actionId: crypto.randomUUID(),
+      expectedRevision: game.revision,
+      cardId: selectedEvent.id,
+      targetCardId: target.id,
+    });
+  };
+  const chooseSwapCard = (card: Card, index: number) => {
+    if (!swapMode || card.team !== game.you.team || blocked) return;
+    if (!swapFirst) {
+      setSwapFirst(card.id);
+      return;
+    }
+    const adjacent = Math.abs(firstIndex - index) === 1;
+    const left = Math.min(firstIndex, index);
+    const crossesGap = game.gapsAfter.includes(game.peloton[left]?.id ?? "");
+    if (!adjacent || crossesGap) {
+      setSwapFirst(card.id);
+      setSwapSecond(null);
+      return;
+    }
+    setSwapSecond(card.id);
+  };
+  const confirmSwap = () => {
+    if (!swapFirst || !swapSecond || blocked) return;
+    const frontCardId = game.peloton[Math.min(firstIndex, secondIndex)]?.id;
+    const backCardId = game.peloton[Math.max(firstIndex, secondIndex)]?.id;
+    if (!frontCardId || !backCardId) return;
+    send({
+      kind: "circuit.swap",
+      actionId: crypto.randomUUID(),
+      expectedRevision: game.revision,
+      frontCardId,
+      backCardId,
+    });
+  };
+
+  if (game.phase === "roundResult" && game.result) return <RoundResult snapshot={snapshot} />;
+  return (
+    <main className="race circuit-race">
+      <section className="race-topbar page-width">
+        <div>
+          <p className="eyebrow">
+            Круговая гонка · круг {game.round} · такт {game.tick}
+          </p>
+          <h1>
+            {flip.animating
+              ? "Пелотон перестраивается…"
+              : pending
+                ? slow
+                  ? "Ход отправлен — сервер отвечает медленнее обычного"
+                  : "Отправляем ход…"
+                : yourTurn
+                  ? game.swapUsedThisTurn
+                    ? "Обмен выполнен — разыграй карту"
+                    : "Твой ход"
+                  : `Ходит ${current?.nickname ?? "соперник"}`}
+          </h1>
+        </div>
+        <div className="mini-standings">
+          {game.players.map((player) => (
+            <div key={player.id} className={player.id === game.turnPlayerId ? "active" : ""}>
+              <span style={{ background: player.team ? TEAM_COLORS[player.team] : undefined }}>
+                {player.nickname[0]}
+              </span>
+              <small>{player.nickname}</small>
+              <strong>{player.handCount}</strong>
+            </div>
+          ))}
+        </div>
+      </section>
+      <section className="track-section">
+        <div className="track-label page-width">
+          <span>ГОЛОВА ГОНКИ</span>
+          <i />
+          <span>ХВОСТ ПЕЛОТОНА</span>
+        </div>
+        <div className="peloton-scroll page-width">
+          <div className="peloton peloton-linear">
+            {Array.from({ length: game.peloton.length + 1 }, (_, index) => {
+              const placement = legalByIndex.get(index);
+              const card = game.peloton[index];
+              const previous = game.peloton[index - 1];
+              const pairGap = swapGap === index;
+              return (
+                <div className="peloton-segment" key={card?.id ?? `tail-${index}`}>
+                  <div className="placement-slot">
+                    {pairGap ? (
+                      <button
+                        className="swap-confirm"
+                        type="button"
+                        disabled={blocked}
+                        onClick={confirmSwap}
+                        aria-label="Поменять выбранных гонщиков"
+                      >
+                        ↔
+                      </button>
+                    ) : placement ? (
+                      <button
+                        className="drop-zone legal"
+                        type="button"
+                        disabled={blocked}
+                        onClick={() => playRider(placement)}
+                        aria-label={`Выложить гонщика на позицию ${index + 1}`}
+                      >
+                        +
+                      </button>
+                    ) : null}
+                    {previous && game.gapsAfter.includes(previous.id) && (
+                      <span className="gap-marker">РАЗРЫВ</span>
+                    )}
+                  </div>
+                  {card && (
+                    <button
+                      ref={flip.register(card.id)}
+                      type="button"
+                      className={`peloton-card ${swapFirst === card.id || swapSecond === card.id ? "swap-selected" : ""} ${selectedEvent && (selectedEvent.event === "gel" ? card.team === game.you.team : card.team !== game.you.team) ? "event-target" : ""}`}
+                      disabled={!yourTurn || blocked}
+                      onClick={() =>
+                        selectedEvent ? playEvent(card) : chooseSwapCard(card, index)
+                      }
+                    >
+                      <RaceCard
+                        card={card}
+                        compact
+                        position={index + 1}
+                        runtime={game.riderRuntime[card.id]}
+                        leader={index === 0}
+                      />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <div className="page-width">
+          <EventFeed messages={game.eventFeed} open={feedOpen} setOpen={setFeedOpen} />
+        </div>
+      </section>
+      <section className="hand-area page-width">
+        <div className="hand-heading">
+          <div>
+            <p className="eyebrow">Твой ход</p>
+            <h2>Выбери карту из руки</h2>
+          </div>
+          <button
+            className={`swap-mode-button ${swapMode ? "selected" : ""}`}
+            type="button"
+            disabled={!yourTurn || blocked || game.swapUsedThisTurn}
+            onClick={() => {
+              setSwapMode(!swapMode);
+              setSelectedId(null);
+              setSwapFirst(null);
+              setSwapSecond(null);
+            }}
+          >
+            {game.swapUsedThisTurn ? "Соседи уже поменяны" : "Поменять соседей"}
+          </button>
+        </div>
+        {swapMode && (
+          <p className="action-help">
+            Выбери своего гонщика, затем соседнего гонщика своей команды. Нажми ↔ между ними. Обмен
+            не завершает ход.
+          </p>
+        )}
+        <div className="hand-cards">
+          {game.you.hand.map((card: HandCard) => (
+            <button
+              type="button"
+              key={card.id}
+              className={`hand-card-button ${selectedId === card.id ? "selected" : ""}`}
+              disabled={!yourTurn || blocked || swapMode}
+              onClick={() => setSelectedId(selectedId === card.id ? null : card.id)}
+            >
+              {isEventCard(card) ? <EventCardView card={card} /> : <RaceCard card={card} />}
+            </button>
+          ))}
+          <div className="deck-counter">
+            <span>{game.you.deckCount}</span>
+            <small>в колоде</small>
+          </div>
+        </div>
+        {selected && (
+          <aside className="card-description" aria-live="polite">
+            <p className="eyebrow">Описание карты</p>
+            {isEventCard(selected) ? (
+              <>
+                <h3>{EVENT_NAMES[selected.event]}</h3>
+                <strong>{EVENT_HELP[selected.event]}</strong>
+                <p>Выбери подсвеченного гонщика на трассе, чтобы разыграть событие.</p>
+              </>
+            ) : (
+              <>
+                <h3>{ROLE_NAMES[selected.role]}</h3>
+                <strong>{RIDER_HELP[selected.role].stats}</strong>
+                <p>{RIDER_HELP[selected.role].text}</p>
+                <p>Выбери доступный знак + на трассе.</p>
+              </>
+            )}
+          </aside>
+        )}
+      </section>
+    </main>
+  );
+}
+
+function MarathonRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
   const { game } = snapshot;
   const [selectedRider, setSelectedRider] = useState<string | null>(null);
   const [draftPlacement, setDraftPlacement] = useState<
@@ -523,10 +836,11 @@ function RaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
   const [feed, setFeed] = useState(game.eventFeed);
   const [feedOpen, setFeedOpen] = useState(false);
   const [slow, setSlow] = useState(false);
+  const riderHand = game.you.hand.filter((card): card is Card => !isEventCard(card));
   const yourTurn = game.turnPlayerId === game.you.id;
   const current = game.players.find((p) => p.id === game.turnPlayerId);
   const placementRequired = game.phase === "placement";
-  const selectedCard = game.you.hand.find((c) => c.id === selectedRider);
+  const selectedCard = riderHand.find((c) => c.id === selectedRider);
   const selectedEventCard = game.you.eventHand.find((c) => c.id === selectedEvent);
   const flip = useFlip(game.revision, game.revision === 0);
   const blocked = Boolean(pending) || flip.animating;
@@ -535,12 +849,11 @@ function RaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
       !selectedCard || !yourTurn || blocked
         ? new Map<number, Placement>()
         : new Map(
-            getLegalPlacements(game.peloton, selectedCard.team, selectedCard.role).map((p) => [
-              placementToIndex(game.peloton, p),
-              p,
-            ]),
+            getLegalPlacements(game.peloton, selectedCard.team, selectedCard.role, game.mode).map(
+              (p) => [placementToIndex(game.peloton, p), p],
+            ),
           ),
-    [game.peloton, selectedCard, yourTurn, blocked],
+    [game.peloton, selectedCard, yourTurn, blocked, game.mode],
   );
   useEffect(() => {
     const handler = (event: DomainEvent) => {
@@ -715,7 +1028,7 @@ function RaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
           </button>
         </div>
         <div className="hand-cards">
-          {game.you.hand.map((card) => (
+          {riderHand.map((card) => (
             <button
               type="button"
               key={card.id}
@@ -783,6 +1096,10 @@ function EventFeed({
   open: boolean;
   setOpen: (value: boolean) => void;
 }) {
+  const visibleMessages = messages
+    .map((message, sequence) => ({ id: `${sequence}:${message}`, message }))
+    .slice(open ? -50 : -1)
+    .reverse();
   return (
     <aside className={`event-feed ${open ? "open" : ""}`} aria-live="polite">
       <div>
@@ -793,12 +1110,9 @@ function EventFeed({
       </div>
       {messages.length ? (
         <ol>
-          {messages
-            .slice(open ? -5 : -1)
-            .reverse()
-            .map((message) => (
-              <li key={message}>{message}</li>
-            ))}
+          {visibleMessages.map(({ id, message }) => (
+            <li key={id}>{message}</li>
+          ))}
         </ol>
       ) : (
         <p>После такта здесь появятся объяснения движения.</p>
@@ -840,14 +1154,30 @@ function RaceCard({
   compact = false,
   position,
   runtime,
+  leader = false,
 }: {
   card: Card;
   compact?: boolean;
   position?: number;
+  leader?: boolean;
   runtime?:
     | { speed: number; staminaUsed: number; gelBonus: number; sheltered: boolean }
     | undefined;
 }) {
+  const initialSpeed = card.role === "sprinter" ? 3 : card.role === "allRounder" ? 2 : 1;
+  const stamina = (() => {
+    if (card.role === "marathoner") return "выносливость не расходуется";
+    const used = runtime?.staminaUsed ?? 0;
+    if (card.role === "allRounder") return `выносливость ${Math.max(0, 5 - used)}/5`;
+    if (used >= 6) return "истощён";
+    return `выносливость ${3 - (used % 3)}/3`;
+  })();
+  const tags = [
+    runtime?.sheltered ? "на колесе" : "",
+    stamina,
+    leader ? "ветер −1" : "",
+    runtime?.gelBonus ? `гель +${runtime.gelBonus}` : "",
+  ].filter(Boolean);
   return (
     <article
       className={`race-card ${compact ? "compact" : ""} ${position && position <= 3 ? `podium-position podium-${position}` : ""}`}
@@ -855,7 +1185,7 @@ function RaceCard({
     >
       <div className="card-top">
         <span>{position ? String(position).padStart(2, "0") : TEAM_NAMES[card.team]}</span>
-        <strong>{runtime ? `⚡${runtime.speed}` : card.number}</strong>
+        <strong>СКР {runtime?.speed ?? initialSpeed}</strong>
       </div>
       <div className={`cyclist-icon ${card.role}`} aria-hidden="true">
         <svg viewBox="0 0 120 76">
@@ -868,17 +1198,13 @@ function RaceCard({
       </div>
       <div className="card-bottom">
         <strong>{ROLE_NAMES[card.role]}</strong>
-        <small>
-          {runtime
-            ? `${runtime.sheltered ? "в укрытии · " : ""}выносливость ${runtime.staminaUsed}${runtime.gelBonus ? " · гель +1" : ""}`
-            : TEAM_NAMES[card.team]}
-        </small>
+        <small>{tags.join(" · ")}</small>
       </div>
     </article>
   );
 }
 function EventCardView({ card }: { card: EventCard }) {
-  const symbols = { injury: "✚", breakdown: "⚙", fatigue: "–2", gel: "+1" } as const;
+  const symbols = { injury: "✚", breakdown: "⚙", fatigue: "−2", gel: "+1" } as const;
   return (
     <article className={`race-card event-card ${card.event}`}>
       <div className="card-top">
@@ -888,7 +1214,7 @@ function EventCardView({ card }: { card: EventCard }) {
       <div className="event-icon">{symbols[card.event]}</div>
       <div className="card-bottom">
         <strong>{EVENT_NAMES[card.event]}</strong>
-        <small>{card.event === "gel" ? "Только своему" : "Выбери гонщика"}</small>
+        <small>{EVENT_HELP[card.event]}</small>
       </div>
     </article>
   );
@@ -956,7 +1282,7 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
         <button className="modal-close" type="button" onClick={onClose}>
           ×
         </button>
-        <p className="eyebrow">Правила версии 4</p>
+        <p className="eyebrow">Правила версии 5</p>
         <h2>Как проходит гонка</h2>
         <ol>
           <li>

@@ -10,7 +10,7 @@ import {
   type ClientToServerEvents,
   CURRENT_RULES_VERSION,
   type GameView,
-  gameActionCommandSchema,
+  gameCommandSchema,
   gameModeSchema,
   type RoomSnapshot,
   type ServerToClientEvents,
@@ -75,6 +75,7 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
       discardCount: room.game.discard.length,
       eventFeed: room.game.eventFeed,
       cumulativeScores: room.game.cumulativeScores,
+      swapUsedThisTurn: room.game.swapUsedThisTurn,
     };
     return { code: room.code, game, updatedAt: room.updatedAt };
   }
@@ -118,6 +119,7 @@ function toSnapshot(room: RoomAggregate, playerId: string): RoomSnapshot {
       discardCount: 0,
       eventFeed: [],
       cumulativeScores: { prima: 0, neva: 0, raketa: 0, luch: 0, voshod: 0 },
+      swapUsedThisTurn: false,
     },
   };
 }
@@ -287,7 +289,7 @@ export async function buildApp(options: AppOptions = {}) {
 
     socket.on("game:action", async (payload) => {
       try {
-        const command = gameActionCommandSchema.parse(payload);
+        const command = gameCommandSchema.parse(payload);
         const code = socket.data.code as string;
         await publishResult(
           code,

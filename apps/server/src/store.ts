@@ -10,7 +10,7 @@ import {
 } from "@virazh/game-engine";
 import type {
   DomainEvent,
-  GameActionCommand,
+  GameCommand,
   GameMode,
   SelectRosterCommand,
   Team,
@@ -64,7 +64,7 @@ export interface Store {
   gameAction(
     code: string,
     playerId: string,
-    command: GameActionCommand,
+    command: GameCommand,
   ): Promise<{ room: RoomAggregate; events: DomainEvent[]; duplicate: boolean }>;
   selectRoster(
     code: string,
@@ -224,7 +224,7 @@ export class MemoryStore implements Store {
     });
   }
 
-  async gameAction(code: string, playerId: string, command: GameActionCommand) {
+  async gameAction(code: string, playerId: string, command: GameCommand) {
     let events: DomainEvent[] = [];
     let duplicate = false;
     const room = this.mutate(code, (current) => {
@@ -521,7 +521,7 @@ export class PostgresStore implements Store {
     return { room: aggregate, events: result.events, duplicate: result.duplicate };
   }
 
-  async gameAction(code: string, playerId: string, command: GameActionCommand) {
+  async gameAction(code: string, playerId: string, command: GameCommand) {
     return this.mutateGame(code, command.actionId, (state) =>
       applyGameAction(state, playerId, command),
     );
