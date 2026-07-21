@@ -23,12 +23,7 @@ async function joinRoom(context: BrowserContext, code: string): Promise<Page> {
 async function activePage(pages: Page[]): Promise<Page> {
   for (let attempt = 0; attempt < 150; attempt += 1) {
     for (const page of pages) {
-      if (
-        (await page
-          .locator(".hand-card-button:not([disabled]), .action-submit:not([disabled])")
-          .count()) > 0
-      )
-        return page;
+      if ((await page.locator(".hand-card-button:not([disabled])").count()) > 0) return page;
     }
     await pages[0]?.waitForTimeout(100);
   }
@@ -36,12 +31,43 @@ async function activePage(pages: Page[]): Promise<Page> {
 }
 
 async function playAction(page: Page): Promise<void> {
-  const rider = page.locator(".hand-card-button:not([disabled])").first();
-  if (await rider.isVisible().catch(() => false)) {
+  const rider = page
+    .locator(".hand-card-button:not([disabled])")
+    .filter({ has: page.locator(".race-card:not(.event-card)") })
+    .first();
+  if ((await rider.count()) > 0) {
     await rider.click();
     await page.locator(".drop-zone.legal:not([disabled])").first().click();
+    return;
   }
-  await page.getByRole("button", { name: /Завершить ход/ }).click();
+  const event = page
+    .locator(".hand-card-button:not([disabled])")
+    .filter({ has: page.locator(".event-card") })
+    .first();
+  await event.click();
+  await page.locator(".peloton-card.event-target:not([disabled])").first().click();
+}
+
+async function playUntil(pages: Page[], finishedText: string, reloadAt?: number): Promise<void> {
+  const primary = pages[0];
+  if (!primary) throw new Error("Нет страницы первого игрока");
+  for (let action = 0; action < 32; action += 1) {
+    if (
+      await primary
+        .getByText(finishedText)
+        .isVisible()
+        .catch(() => false)
+    )
+      return;
+    if (action === reloadAt) {
+      await primary.reload();
+      await expect(primary.getByText(/Твой ход|Ходит/).first()).toBeVisible();
+    }
+    const active = await activePage(pages);
+    await playAction(active);
+    await active.waitForTimeout(150);
+  }
+  throw new Error(`Не дождались экрана «${finishedText}»`);
 }
 
 test("два игрока проводят два круга, видят движение и переживают reload", async ({
@@ -60,27 +86,12 @@ test("два игрока проводят два круга, видят дви�
   await expect(page.getByText(/Твой ход|Ходит/).first()).toBeVisible();
   await expect(page.locator(".track-label span")).toHaveText(["ГОЛОВА ГОНКИ", "ХВОСТ ПЕЛОТОНА"]);
 
-  for (let action = 0; action < 20; action += 1) {
-    if (action === 8) {
-      await page.reload();
-      await expect(page.getByText(/Твой ход|Ходит/).first()).toBeVisible();
-    }
-    const active = await activePage([page, second]);
-    await playAction(active);
-    if (action < 19)
-      await expect(active.getByText(/Твой ход|Ходит/).first()).toBeVisible({ timeout: 10_000 });
-  }
+  await playUntil([page, second], "Первый круг завершён", 8);
 
   await expect(page.getByText("Первый круг завершён")).toBeVisible();
   await page.getByRole("button", { name: /Начать второй круг/ }).click();
   await expect(second.getByText(/круг 2/).first()).toBeVisible({ timeout: 15_000 });
-  for (let action = 0; action < 20; action += 1) {
-    const active = await activePage([page, second]);
-    await playAction(active);
-    await expect(active.getByText(/Твой ход|Ходит|Гонка завершена/).first()).toBeVisible({
-      timeout: 10_000,
-    });
-  }
+  await playUntil([page, second], "Гонка завершена");
 
   await expect(page.getByText("Гонка завершена")).toBeVisible();
   await expect(second.getByText("Гонка завершена")).toBeVisible();
