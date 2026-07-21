@@ -22,4 +22,4 @@ COPY --from=build /app/apps/server/dist apps/server/dist
 COPY --from=build /app/apps/web/dist apps/web/dist
 COPY --from=build /app/apps/server/drizzle apps/server/drizzle
 EXPOSE 3000
-CMD ["node", "apps/server/dist/index.js"]
+CMD ["node", "apps/server/dist/bootstrap.js"]

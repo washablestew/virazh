@@ -8,6 +8,13 @@
       "when": 1784503434953,
       "tag": "0000_colorful_thanos",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1784510000000,
+      "tag": "0001_add_game_mode",
+      "breakpoints": true
     }
   ]
 }
