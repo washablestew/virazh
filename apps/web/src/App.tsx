@@ -201,7 +201,7 @@ function Home({ onEnter, initialCode }: { onEnter: (code: string) => void; initi
         <h1>
           Веди команду.
           <br />
-          <em>Разрывай</em> пелотон.
+          <em>Возглавь</em> пелотон.
         </h1>
         <p className="hero-description">
           Подбирай состав, береги выносливость и атакуй в нужный момент. Три места. Один финиш.
@@ -648,9 +648,7 @@ function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
       return;
     }
     const adjacent = Math.abs(firstIndex - index) === 1;
-    const left = Math.min(firstIndex, index);
-    const crossesGap = game.gapsAfter.includes(game.peloton[left]?.id ?? "");
-    if (!adjacent || crossesGap) {
+    if (!adjacent) {
       setSwapFirst(card.id);
       setSwapSecond(null);
       return;
@@ -750,9 +748,6 @@ function CircuitRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
                         +
                       </button>
                     ) : null}
-                    {previous && game.gapsAfter.includes(previous.id) && (
-                      <span className="gap-marker">РАЗРЫВ</span>
-                    )}
                     {formation && !placement && !pairGap && (
                       <span
                         className={`formation-marker ${formation.type} ${formation.status}`}
@@ -1005,9 +1000,8 @@ function MarathonRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
               {Array.from({ length: game.peloton.length + 1 }, (_, index) => {
                 const placement = legalByIndex.get(index);
                 const card = game.peloton[index];
-                const gap = card && game.gapsAfter.includes(card.id);
                 return (
-                  <div className={`peloton-unit ${gap ? "has-gap" : ""}`} key={card?.id ?? "tail"}>
+                  <div className="peloton-unit" key={card?.id ?? "tail"}>
                     <button
                       className={`drop-zone ${placement ? "legal" : ""}`}
                       type="button"
@@ -1038,7 +1032,6 @@ function MarathonRaceBoard({ snapshot }: { snapshot: RoomSnapshot }) {
                         />
                       </button>
                     )}
-                    {gap && <span className="gap-marker">РАЗРЫВ</span>}
                   </div>
                 );
               })}
@@ -1323,7 +1316,7 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
         <button className="modal-close" type="button" onClick={onClose}>
           ×
         </button>
-        <p className="eyebrow">Правила версии 6</p>
+        <p className="eyebrow">Правила версии 7</p>
         <h2>Как проходит гонка</h2>
         <ol>
           <li>
@@ -1352,9 +1345,9 @@ function Rules({ open, onClose }: { open: boolean; onClose: () => void }) {
             <div>
               <strong>Меняй тактику</strong>
               <p>
-                Два соседних свежих спринтера одной команды делают рывок через ближайшего соперника.
-                Три спринтера образуют поезд и получают +1 к скорости на такт. Обе связки тратят
-                дополнительную выносливость.
+                Два соседних спринтера одной команды перемещаются в голову, если хотя бы один не
+                истощён. После атаки связку нужно разобрать и собрать заново. Три свежих спринтера
+                образуют поезд и получают +1 к скорости на такт.
               </p>
             </div>
           </li>

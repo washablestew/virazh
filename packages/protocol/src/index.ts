@@ -11,7 +11,7 @@ export const gamePhases = [
   "roundResult",
   "finished",
 ] as const;
-export const CURRENT_RULES_VERSION = 6;
+export const CURRENT_RULES_VERSION = 7;
 
 export const teamSchema = z.enum(teamIds);
 export const riderRoleSchema = z.enum(riderRoles);
@@ -159,7 +159,6 @@ export const movementSchema = z.object({
     "sprint-link",
     "sprint-trio",
     "swap",
-    "gap-closed",
     "breakdown",
     "fatigue",
     "injury",
@@ -218,7 +217,6 @@ export const gameViewSchema = z.object({
   you: privatePlayerStateSchema,
   peloton: z.array(cardSchema),
   riderRuntime: z.record(z.string(), riderRuntimeSchema),
-  gapsAfter: z.array(z.string()),
   result: gameResultSchema.nullable(),
   discardCount: z.number().int().nonnegative(),
   eventFeed: z.array(z.string()),
